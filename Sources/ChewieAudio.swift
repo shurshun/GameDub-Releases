@@ -9,8 +9,22 @@ import Foundation
   }() {
     didSet { UserDefaults.standard.set(voice,forKey:"chewie.voice") }
   }
-  @Published var permitted = false
-  @Published var speak = true
+  enum Permission { case none, once, session, always }
+  private static let permissionKey = "chewie.paidUntilRevoked"
+  @Published var permission: Permission = UserDefaults.standard.bool(forKey:ChewieAudio.permissionKey) ? .always : .none {
+    didSet {
+      if (oldValue == .always) != (permission == .always) {
+        UserDefaults.standard.set(permission == .always,forKey:Self.permissionKey)
+      }
+    }
+  }
+  var permitted: Bool { permission != .none }
+  func finishQuestion() {
+    if permission == .once { permission = .none }
+  }
+  @Published var speak = UserDefaults.standard.object(forKey:"chewie.speak") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(speak,forKey:"chewie.speak") }
+  }
   @Published var seconds = 0.0
   @Published var replies = 0
   @Published var estimate = 0.0

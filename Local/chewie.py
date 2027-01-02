@@ -41,8 +41,8 @@ class Wake:
     def score(self, x):
         return min(self.distances(features(x[:16000])),default=(1.,0))
 
-    def distances(self, sample):
-        for ref in self.refs:
+    def distances(self, sample, references=None):
+        for ref in (self.refs if references is None else references):
             rows, cols = len(ref), min(len(sample), int(len(ref)*1.45))
             if cols < rows * .72:
                 continue
@@ -87,6 +87,7 @@ class Listener:
         self.lead = []
         self.onset = 0
         self.quiet = 0
+        self.levels = []
         self.waiting = 0
         self.active = False
 
@@ -124,10 +125,17 @@ class Listener:
             if score > .23:
                 continue
             anti = min(self.anti.distances(window),default=(0.,0))[0]
-            # A relaxed threshold requires agreement from several personal
-            # templates, with an extra margin against similar-sounding words.
-            personal = self.count >= 5 and len(distances) >= 4 and distances[3][0] < .235
-            if (score < .19 and score+.032 < anti) or (personal and score+.042 < anti):
+            # One atypical enrollment must not activate the microphone.
+            if self.count >= 5:
+                agreed = len(distances) >= 4 and distances[3][0] < .18
+                match = agreed and score < .16 and score+.05 < anti
+                if not match:
+                    # Keep the factory templates independent of personal outliers.
+                    factory = min(self.wake.distances(window,self.base),default=(1.,0))[0]
+                    match = factory < .17 and factory+.04 < anti
+            else:
+                match = score < .17 and score+.04 < anti
+            if match:
                 self.active = True
                 self.onset = start//2
                 emit("listening")
@@ -150,6 +158,19 @@ class Listener:
         if not self.samples:
             self.samples.extend(self.lead)
         self.samples.append(x.copy())
+        self.levels.append(rms)
+        if self.waiting and len(self.levels) == 20:
+            # A steady noise floor is not the beginning of a follow-up.
+            floor = sum(self.levels) / len(self.levels)
+            if floor and max(self.levels) < floor*1.3 and min(self.levels) > floor*.7:
+                self.noise = floor
+                self.samples.clear()
+                self.levels.clear()
+                self.quiet = 0
+                self.waiting = max(0,self.waiting-20)
+                if not self.waiting:
+                    emit("idle")
+                return
         self.quiet = 0 if loud else self.quiet+1
         n = len(self.samples)
         if not self.waiting and not self.calibrating and not self.active and (n in (22,31,40,49,58) or self.quiet == 10):
@@ -158,11 +179,26 @@ class Listener:
             # Continuous background noise should not mask the next ten seconds.
             self.noise = max(.0004,float(np.percentile([np.sqrt(np.mean(v*v)) for v in self.samples],20)))
             self.samples = self.samples[-30:]
+            self.levels = self.levels[-30:]
             self.quiet = 0
             return
-        if self.quiet < (18 if self.calibrating else 28) and n < 500:
-            return
+        # Only shorten a confirmed question. Keep the detector's lookahead
+        # and training windows unchanged. One frame is 20 ms.
+        question = self.active or self.waiting
+        limit = 18 if self.calibrating else (14 if question else 28)
+        if n < 500 and self.quiet < limit:
+            if not question or len(self.levels) < 20:
+                return
+            # A steady background above the onset threshold otherwise keeps
+            # resetting quiet. Require contrast with speech and low variation.
+            tail = self.levels[-14:]
+            floor = sum(tail) / len(tail)
+            if (floor > .012 or max(self.levels[:-14]) < 5 * floor
+                    or max(tail) > 1.30 * floor or min(tail) < .70 * floor):
+                return
+            self.noise = max(.0004, floor)
         audio = np.concatenate(self.samples[self.onset:])
+        self.tail_ms = 0 if n >= 500 else limit * 20
         accepted, follow = self.active, bool(self.waiting)
         self.reset()
         if self.calibrating:
@@ -177,7 +213,6 @@ class Listener:
         elif accepted or follow:
             if accepted and len(features(audio)) < 68:
                 self.waiting = 250
-                emit("listening")
             else:
                 return audio
 
@@ -248,7 +283,7 @@ def main():
                     with wave.open(wav, "wb") as out:
                         out.setparams((1,2,16000,0,"NONE",""))
                         out.writeframes((np.clip(audio,-1,1)*32767).astype("<i2").tobytes())
-                    emit("voice",wav=base64.b64encode(wav.getvalue()).decode())
+                    emit("voice",tail=str(listener.tail_ms),wav=base64.b64encode(wav.getvalue()).decode())
                     break
             elif kind == "frame":
                 blocked = True

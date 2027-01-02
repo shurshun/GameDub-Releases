@@ -43,9 +43,10 @@ struct AssistPanel:View {
         Text("Отправить вопрос в OpenAI? \(ai.localSpeech || !ai.audio.speak ? "Распознавание платное." : "Распознавание и озвучка платные.") ChatGPT получит текст и контекст игры. \(ai.hasQuestionFrame ? "Кадр Xbox приложен." : "Без кадра.")")
           .fixedSize(horizontal:false,vertical:true)
         HStack {
-          Button("Только этот вопрос") { ai.consent(true,once:true) }.help("Разрешить обработку только текущего вопроса")
-          Button("До выхода из GameDub") { ai.consent(true) }.help("Разрешить обработку вопросов до закрытия приложения")
-          Button("Отмена") { ai.consent(false) }.help("Отменить вопрос без отправки")
+          Button("Только этот вопрос") { ai.consent(.once) }.help("Разрешить обработку только текущего вопроса")
+          Button("До выхода") { ai.consent(.session) }.help("Разрешить обработку вопросов до закрытия приложения")
+          Button("Всегда разрешать") { ai.consent(.always) }.help("До ручного отзыва в настройках Чуви")
+          Button("Отмена") { ai.consent(.none) }.help("Отменить вопрос без отправки")
         }
       }.padding(12)
     }

@@ -9,6 +9,7 @@ import ImageIO
   private var pending = ""
   private var once = false
   private var cloud: Task<Void,Never>?
+  private var recognition: Task<String,Error>?
   private var timer: Task<Void,Never>?
   @Published var visible = false
   @Published var ready = false
@@ -20,7 +21,9 @@ import ImageIO
   @Published var question = ""
   @Published var still: Data?
   let audio = ChewieAudio()
-  weak var session:Session?
+  weak var session:Session? {
+    didSet { if oldValue !== session { closeOutput() } }
+  }
   @Published var starting = false
   @Published var power:Float = 0
   @Published var talking = false
@@ -30,36 +33,65 @@ import ImageIO
   @Published private(set) var wakes = 0
   @Published private(set) var bestDistance = 1.0
   @Published private(set) var inputPeak:Float = 0
+  @Published private(set) var micPeak:Float = 0
+  @Published private(set) var endpointMS = 0
   @Published private(set) var checks = 0
   @Published var pendingConsent = false
   var hasQuestionFrame:Bool { held?.1 != nil }
   private var held: (Data,String?,String?)?
-  private var singleQuestion = false
   private var monitor:Task<Void,Never>?
   private var lastMeter = 0.0
+  private var lastPCM = 0.0
+  private var retried = false
   private func releaseConsent() {
-    if singleQuestion { audio.permitted = false }
-    singleQuestion = false
+    recognition?.cancel()
+    recognition = nil
+    audio.finishQuestion()
     held = nil
     pendingConsent = false
   }
-  func consent(_ allow:Bool,once:Bool = false) {
+  func consent(_ permission:ChewieAudio.Permission) {
     guard let held else { return }
     cloud?.cancel()
     self.held = nil
     pendingConsent = false
-    guard allow else { reset("Вопрос не отправлен"); return }
-    singleQuestion = once
-    audio.permitted = true
+    guard permission != .none else { reset("Вопрос не отправлен"); return }
+    audio.permission = permission
     submit(held.0,held.1,held.2)
   }
-  private var preview:AVAudioEngine?
-  private let previewNode = AVAudioPlayerNode()
+  private var outputEngine: AVAudioEngine?
+  private var outputDevice: UInt32?
+  private var outputGeneration = 0
+  private let outputPlayer = AVAudioPlayerNode()
+  private func closeOutput() {
+    outputGeneration += 1
+    queued = 0
+    outputPlayer.stop()
+    outputEngine?.stop()
+    outputEngine?.detach(outputPlayer)
+    outputEngine = nil
+    outputDevice = nil
+  }
+  private func prepareOutput() throws {
+    // Only the LG transport requires a shared offline graph.
+    if session?.arcAssistant != nil { return }
+    let target = session?.outputID
+    if outputDevice == target, outputEngine?.isRunning == true { return }
+    closeOutput()
+    let engine = AVAudioEngine()
+    if let target { try HAL.selectOutput(target,on:engine) }
+    engine.attach(outputPlayer)
+    engine.connect(outputPlayer,to:engine.mainMixerNode,format:TranslationPCM.format)
+    do { try engine.start() }
+    catch { engine.detach(outputPlayer); throw error }
+    outputDevice = target
+    outputEngine = engine
+  }
   private var queued = 0
   private var wav:Data?
-  @Published var search = false {
+  @Published var search = UserDefaults.standard.bool(forKey:"chewie.search") {
     didSet {
-      if search && remote?.screen == nil { remote?.screen = XboxScreen() }
+      UserDefaults.standard.set(search,forKey:"chewie.search")
       if !search { previous?.cancel(); previous = nil }
     }
   }
@@ -81,7 +113,7 @@ import ImageIO
     didSet {
       objectWillChange.send()
       oldValue?.screen = nil
-      if visible || search { remote?.screen = XboxScreen() }
+      if visible { remote?.screen = XboxScreen() }
       if remote != nil { still = nil; answer = ""; question = "" }
     }
   }
@@ -141,7 +173,7 @@ import ImageIO
     microphone.isEmpty ? ChewieMic.preferred(microphones) : microphones.first { $0.uniqueID == microphone }
   }
   private let writer = DispatchQueue(label:"GameDub.assistant")
-  private var narrator:AVAudioPlayerNode { session?.assistant ?? previewNode }
+  private var narrator:AVAudioPlayerNode { session?.arcAssistant ?? outputPlayer }
   private var speechTask: Task<Void,Never>?
   private var token = UUID()
   private var micID = UUID()
@@ -173,16 +205,27 @@ import ImageIO
       try p.run()
       worker = p
       input = incoming.fileHandleForWriting
-      Task { [weak self] in
-        do {
-          for try await line in outgoing.fileHandleForReading.bytes.lines {
-            guard let self, token == id else { return }
-            if let event = try? JSONDecoder().decode([String:String].self,from:Data(line.utf8)) {
-              receive(event)
+      // A quiet synthesizer must never block the detector's pipe.
+      let reader = outgoing.fileHandleForReading
+      DispatchQueue(label:"GameDub.detector.events",qos:.userInitiated).async { [weak self] in
+        var buffer = Data()
+        while true {
+          let chunk = reader.availableData
+          guard !chunk.isEmpty else { break }
+          buffer.append(chunk)
+          guard buffer.count <= 16*1024*1024 else { break }
+          while let end = buffer.firstIndex(of:10) {
+            let line = buffer[..<end]
+            buffer.removeSubrange(...end)
+            guard let event = try? JSONDecoder().decode([String:String].self,from:line) else { continue }
+            DispatchQueue.main.async { [weak self] in
+              guard let self, self.token == id else { return }
+              self.receive(event)
             }
           }
-        } catch {}
-        if let self, self.token == id {
+        }
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.token == id else { return }
           self.stop()
           self.visible = true
           self.status = "Движок остановился. Проверь установку детектора."
@@ -199,7 +242,8 @@ import ImageIO
     previous?.cancel(); previous = nil; source = nil
     token = UUID()
     speechTask?.cancel()
-    narrator.stop(); preview?.stop(); preview?.detach(previewNode); preview = nil
+    session?.arcAssistant?.stop()
+    closeOutput()
     wav = nil; queued = 0; showCard = false
     stopMic()
     remote?.screen = nil
@@ -257,9 +301,11 @@ import ImageIO
       checks += 1
       bestDistance = min(bestDistance,Double(text) ?? 1)
     case "meter" where mic && !busy:
-      inputPeak = max(inputPeak,Float(text) ?? 0)
+      micPeak = Float(text) ?? 0
+      inputPeak = max(inputPeak,micPeak)
       lastMeter = ProcessInfo.processInfo.systemUptime
       meterTicks += 1
+      if meterTicks >= 25 { retried = false }
       power = min(1,sqrt(max(0,Float(text) ?? 0)*6))
     case "listening" where mic && !listening && !busy && !training:
       wakes += 1
@@ -270,6 +316,7 @@ import ImageIO
     case "idle" where mic: reset()
     case "voice" where mic && !training && !busy:
       guard let data = Data(base64Encoded:event["wav"] ?? "") else { reset("Повтори вопрос"); return }
+      endpointMS = Int(event["tail"] ?? "") ?? 0
       question = ""
       ask(data)
     case "frame" where busy:
@@ -303,14 +350,9 @@ import ImageIO
   private func stream(_ data:Data,id:UUID,cue:Bool = false) throws {
     guard token == id else { throw CancellationError() }
     let pcm = try TranslationPCM.decode(data)
-    if session == nil && preview == nil {
-      let engine = AVAudioEngine()
-      preview = engine
-      engine.attach(previewNode)
-      engine.connect(previewNode,to:engine.mainMixerNode,format:TranslationPCM.format)
-      try engine.start()
-    }
-    if let session, session.recovering || !session.engine.isRunning { return }
+    if session?.recovering == true { return }
+    try prepareOutput()
+    let generation = outputGeneration
     let node = narrator
     node.volume = min(1,gain)
     let peak = AssistSound.amplify(pcm,by:gain)
@@ -321,7 +363,7 @@ import ImageIO
     queued += 1
     node.scheduleBuffer(pcm,completionCallbackType:session?.arcStatus == nil ? .dataPlayedBack : .dataRendered) { [weak self] _ in
       Task { @MainActor in
-        guard let self,self.token == id else { return }
+        guard let self,self.token == id, self.outputGeneration == generation else { return }
         self.queued = max(0,self.queued-1)
         if cue && self.queued == 0 { self.narrator.stop() }
       }
@@ -330,7 +372,7 @@ import ImageIO
   }
   func previewVoice() {
     guard !active, !mic, audio.speak else { return }
-    if !localSpeech && !audio.permitted { singleQuestion = true; audio.permitted = true }
+    if !localSpeech && !audio.permitted { audio.permission = .once }
     let id = token, name = localSpeech ? roleName : audio.voice.capitalized
     busy = true
     audition = "Подготовка · " + name
@@ -358,6 +400,13 @@ import ImageIO
       } catch { if id == token { audition = error.localizedDescription } }
     }
   }
+  private func recognize(_ voice:Data) async throws -> String {
+    try Task.checkCancellation()
+    try await plan.prepare()
+    try Task.checkCancellation()
+    status = "Распознаю вопрос…"
+    return try await audio.transcribe(voice)
+  }
   func ask(_ voice:Data? = nil) {
     guard ready, !busy,!training else { return }
     guard voice != nil || !question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { reset("Введи вопрос"); return }
@@ -365,6 +414,9 @@ import ImageIO
     paused = true; busy = true; listening = false; answer = ""
     if once { stopMic() }
     status = "Готовлю вопрос…"
+    if let voice, audio.permitted {
+      recognition = Task { try await recognize(voice) }
+    }
     rememberFrame()
     let id = token, screen = remote?.screen, sample = still
     cloud = Task {
@@ -388,7 +440,7 @@ import ImageIO
       let id = token
       cloud = Task {
         try? await Task.sleep(for:.seconds(75))
-        if !Task.isCancelled && token == id && pendingConsent { consent(false) }
+        if !Task.isCancelled && token == id && pendingConsent { consent(.none) }
       }
       return
     }
@@ -396,15 +448,21 @@ import ImageIO
     let voiced = (localSpeech || audio.permitted) && audio.speak
     cloud = Task {
       do {
-        status = "Проверяю подписку…"
-        try await plan.prepare()
         try Task.checkCancellation()
         if let voice {
-          status = "Распознаю вопрос…"
-          let transcript = try await audio.transcribe(voice)
+          let transcript: String
+          if let recognition {
+            transcript = try await recognition.value
+          } else {
+            transcript = try await recognize(voice)
+          }
           guard id == token else { return }
           question = transcript
+        } else {
+          status = "Проверяю подписку…"
+          try await plan.prepare()
         }
+        try Task.checkCancellation()
         let sites = Guides.sites(title,guideDomains)
         let cache = UserDefaults.standard.stringArray(forKey:sourceKey) ?? []
         if question.lowercased().contains("открой источник") {
@@ -483,7 +541,7 @@ import ImageIO
     training = false
   }
   func toggleMic(_ kind:String = "reset") {
-    if mic { stopMic(); if !busy { reset() }; return }
+    if mic { retried = false; stopMic(); if !busy { reset() }; return }
     let id = UUID()
     micID = id
     Task { [self] in
@@ -499,6 +557,7 @@ import ImageIO
         guard gate.wait(timeout:.now()) == .success else { return }
         Task { @MainActor in
           guard let self, self.micID == id, !self.paused, self.mic else { gate.signal(); return }
+          self.lastPCM = ProcessInfo.processInfo.systemUptime
           self.send(["kind":"mic","rate":16000,"pcm":data.base64EncodedString()])
           self.writer.async { gate.signal() }
         }
@@ -510,8 +569,10 @@ import ImageIO
         guard micID == id, visible, ready, !busy else { engine.stop(); return }
         if localSpeech && audio.speak && !training && kind != "train" { try? speaker.warm() }
         mic = true
+        micPeak = 0; endpointMS = 0
         meterTicks = 0; checks = 0; bestDistance = 1; inputPeak = 0; wakes = 0
         lastMeter = ProcessInfo.processInfo.systemUptime
+        lastPCM = lastMeter
         begin(kind,temporary:true)
         monitor = Task { [weak self] in
           while !Task.isCancelled {
@@ -519,9 +580,23 @@ import ImageIO
             guard let self, !Task.isCancelled, self.micID == id else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if self.busy || self.paused { self.lastMeter = now; continue }
-            if now - self.lastMeter > 3 {
+            if now - self.lastMeter > 5 {
+              let noInput = now - self.lastPCM > 5
+              let retry = !self.retried && !self.training && !self.listening && kind == "reset"
               self.stopMic()
-              self.reset("Нет данных с микрофона. Проверь вход Чуви.")
+              if retry {
+                self.retried = true
+                if noInput {
+                  self.starting = true
+                  self.toggleMic()
+                } else {
+                  self.stop()
+                  self.activate("reset")
+                }
+              } else {
+                self.reset(noInput ? "Нет звука от выбранного микрофона. Проверь вход Чуви." :
+                  "Микрофон работает, но детектор Чуви не отвечает.")
+              }
               return
             }
           }
@@ -620,9 +695,13 @@ struct ChewieSettings: View {
         Text("Авто · " + (ChewieMic.preferred(ai.microphones)?.localizedName ?? "нет входа")).tag("")
         if !ai.microphone.isEmpty && ai.inputDevice == nil { Text("Недоступен").tag(ai.microphone) }
         ForEach(ai.microphones,id:\.uniqueID) { device in Text(device.localizedName).tag(device.uniqueID) }
-      }.disabled(ai.mic || ai.busy).help("Вход для Чуви. Авто предпочитает микрофон MacBook.").onAppear { ai.microphones = ChewieMic.devices() }
+      }.disabled(ai.mic || ai.busy).help("Авто выбирает встроенный микрофон, чтобы AirPods оставались в режиме воспроизведения.").onAppear { ai.microphones = ChewieMic.devices() }
+      if let input = ai.inputDevice, ChewieMic.bluetooth(input) {
+        Text("Микрофон Bluetooth может прервать звук наушников. Для AirPods выбери встроенный вход Mac.")
+          .font(.caption).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true)
+      }
       if ai.mic {
-        Text(String(format:"Вход %.1f с · пик %.3f · проверок %d · дистанция %.3f · активаций %d",Double(ai.meterTicks)/5,ai.inputPeak,ai.checks,ai.bestDistance,ai.wakes))
+        Text(String(format:"Микрофон %.1f с · уровень %.4f · пик %.3f · активаций %d · пауза %d мс",Double(ai.meterTicks)/5,ai.micPeak,ai.inputPeak,ai.wakes,ai.endpointMS))
           .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
       }
       switch section {
@@ -679,18 +758,23 @@ private struct PlanSettings:View {
         if plan.connected {
           Label("Вы вошли в ChatGPT",systemImage:"checkmark.circle.fill").foregroundStyle(.mint)
           Spacer()
-          Button("Выйти") { audio.permitted = false; plan.perform("logout") }.disabled(plan.busy)
+          Button("Выйти") { plan.perform("logout") }.disabled(plan.busy)
         } else if plan.busy { ProgressView().controlSize(.small); Button("Отмена") { plan.cancel() } }
         else { Button("Войти через ChatGPT") { plan.perform("login") } }
         Button("Забыть историю") { ai.forget() }.disabled(ai.busy || ai.game.isEmpty).help("Удалить вопросы, ответы и ссылки этой игры на Mac")
       }
       Text("ChatGPT получает вопрос, кадр и до 6 диалогов.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
       Toggle("Поиск по справочникам · текущий и предыдущий кадры",isOn:$ai.search).disabled(ai.busy).help("Искать в справочниках игры с учётом предыдущего кадра")
-      if ai.search { Text("Xbox · до 3 секунд в памяти. «Открой источник» откроет статью.").font(.caption) }
+      Text(ai.search ? "Xbox · до 3 секунд в памяти. «Открой источник» откроет статью." : "Поиск выключен · настройки сохраняются автоматически.").font(.caption).lineLimit(1)
       if !plan.status.isEmpty { Text(plan.status).font(.callout).lineLimit(2) }
       Divider()
-      if audio.permitted {
-        Button("Отозвать разрешение на платные запросы") { audio.permitted = false }.disabled(ai.active)
+      Toggle("Платные запросы OpenAI до ручного отзыва",isOn:Binding(
+        get:{ audio.permission == .always },
+        set:{ audio.permission = $0 ? .always : .none }
+      )).disabled(ai.active || ai.pendingConsent)
+        .help("Распознавание вопроса и голос OpenAI оплачиваются по API. Выключи, чтобы отозвать разрешение.")
+      if audio.permission == .session {
+        Button("Отозвать разрешение до выхода") { audio.permission = .none }.disabled(ai.active)
       }
       Group {
         HStack {

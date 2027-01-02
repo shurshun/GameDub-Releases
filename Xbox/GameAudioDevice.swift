@@ -2,7 +2,7 @@ import AVFoundation
 import WebRTC
 
 // WebRTC requires all calls to getPlayoutData on the same thread. No hardware
-// device here: Session owns the only audible output and the ducking mixer.
+// device here. Xbox is receive-only. Game Assist captures its own microphone.
 final class GameAudioDevice: NSObject, RTCAudioDevice, @unchecked Sendable {
   static let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
   let deliver: (AVAudioPCMBuffer) -> Void
