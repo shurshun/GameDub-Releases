@@ -47,8 +47,6 @@ import Accelerate
           try engine.enableManualRenderingMode(.offline, format: fmt, maximumFrameCount: 2048)
           engine.attach(session.voice)
           engine.connect(session.voice, to: engine.mainMixerNode, format: fmt)
-          engine.attach(session.assistant)
-          engine.connect(session.assistant, to: engine.mainMixerNode, format: TranslationPCM.format)
           engine.attach(session.original)
           engine.connect(session.original, to: engine.mainMixerNode, format: fmt)
           session.connectLines()

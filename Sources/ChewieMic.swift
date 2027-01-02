@@ -6,6 +6,10 @@ final class ChewieMic: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
   static func devices() -> [AVCaptureDevice] {
     AVCaptureDevice.DiscoverySession(deviceTypes:[.microphone],mediaType:.audio,position:.unspecified).devices
   }
+  static func bluetooth(_ device: AVCaptureDevice) -> Bool {
+    device.transportType == Int32(kAudioDeviceTransportTypeBluetooth) ||
+      device.transportType == Int32(kAudioDeviceTransportTypeBluetoothLE)
+  }
   static func preferred(_ devices:[AVCaptureDevice]) -> AVCaptureDevice? {
     devices.first { $0.transportType == Int32(kAudioDeviceTransportTypeBuiltIn) }
       ?? devices.first { $0.uniqueID == AVCaptureDevice.default(for:.audio)?.uniqueID }

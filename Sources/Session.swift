@@ -3,7 +3,11 @@ import Accelerate
 import CryptoKit
 
 final class Session {
-  let assistant = AVAudioPlayerNode()
+  // LG has one offline UDP mix. Mac playback uses Chewie's own engine.
+  private(set) var arcAssistant: AVAudioPlayerNode?
+  private var lastRender = 0.0
+  private var longestInterval = 0.0
+  private var renderCount = 0
   let engine = AVAudioEngine(), original = AVAudioPlayerNode(), voice = AVAudioPlayerNode()
   let tap = Tap()
   let root: URL
@@ -33,7 +37,8 @@ final class Session {
   var translatedText: String? { translation?.transcript }
   var diagnostics: String {
     if let translation { return translation.summary }
-    let summary = "Сигнал \(audibleSamples/8000) с · окон \(scans) · ролик \(bestMovie) (\(bestVotes)) · пусков \(plays)"
+    let outputStats = remoteInput && arc == nil ? "Выход · перезапусков \(routeGeneration) · буферов \(renderCount) · макс. интервал \(Int(longestInterval*1000)) мс\n" : ""
+    let summary = outputStats + "Сигнал \(audibleSamples/8000) с · окон \(scans) · ролик \(bestMovie) (\(bestVotes)) · пусков \(plays)"
     return captureStatus.isEmpty ? summary : summary + "\n" + captureStatus
   }
 
@@ -148,6 +153,7 @@ final class Session {
   private var retryAt = 0.0
   private var deadline = 0.0
   private var routeGeneration = 0
+  private var lastBacklogRecovery = -Double.infinity
   var recovering: Bool { deadline != 0 }
   var restored: (UInt32) -> Void = { _ in }
 
@@ -160,7 +166,6 @@ final class Session {
     routeGeneration += 1
     engine.stop()
     original.stop()
-    assistant.stop()
     finishMovie()
     voice.stop()
     for slot in activeLines.values { players[slot].stop() }
@@ -254,8 +259,12 @@ final class Session {
     if translation == nil { connectLines() }
     engine.attach(original)
     engine.attach(voice)
-    engine.attach(assistant)
-    engine.connect(assistant, to:engine.mainMixerNode, format:TranslationPCM.format)
+    if arc != nil {
+      let node = AVAudioPlayerNode()
+      engine.attach(node)
+      engine.connect(node,to:engine.mainMixerNode,format:TranslationPCM.format)
+      arcAssistant = node
+    }
     engine.connect(original, to: engine.mainMixerNode, format: format)
     engine.connect(
       voice, to: engine.mainMixerNode,
@@ -294,7 +303,7 @@ final class Session {
     }
   }
   func updateBalance() {
-    let ducking = (speaking && voice.volume > 0) || (assistant.isPlaying && assistant.volume > 0)
+    let ducking = speaking && voice.volume > 0
     let target: Float = movie != nil && voice.volume > 0 ? 0 : (ducking ? min(duckLevel,originalLevel) : originalLevel)
     original.volume += (target-original.volume) * (ducking ? 0.5 : 0.14)
   }
@@ -379,6 +388,12 @@ final class Session {
     guard !recovering else { return }
     if !engine.isRunning && outputUID != nil { suspendOutput(); return }
     if demo == nil && queuedOriginalFrames > Int(pcm.format.sampleRate * 0.15) + startupFrames {
+      // AirPods can pause rendering before the engine reports a route change.
+      if outputUID != nil && lastInput - lastBacklogRecovery > 8 {
+        lastBacklogRecovery = lastInput
+        suspendOutput()
+        return
+      }
       onEnd("Аудиовыход не успевает за источником")
       return
     }
@@ -395,8 +410,14 @@ final class Session {
       let epoch = routeGeneration
       queuedOriginalFrames += frames
       original.scheduleBuffer(pcm, completionCallbackType: .dataRendered) { [weak self] _ in
+        let rendered = ProcessInfo.processInfo.systemUptime
         DispatchQueue.main.async {
           guard let self, !self.stopped, self.routeGeneration == epoch else { return }
+          if self.remoteInput {
+            if self.lastRender > 0 { self.longestInterval = max(self.longestInterval,rendered-self.lastRender) }
+            self.lastRender = rendered
+            self.renderCount += 1
+          }
           self.queuedOriginalFrames -= frames
           // Discard unused startup allowance as the queue drains. Never increase it.
           self.startupFrames = min(self.startupFrames, self.queuedOriginalFrames)
@@ -693,6 +714,7 @@ final class Session {
     timer?.invalidate()
     timer = nil
     closeCapture()
+    arcAssistant?.stop()
     arc?.stop()
     arc = nil
     tap.close()

@@ -20,7 +20,9 @@ import SwiftUI
   private var remote: Remote? { didSet { chewie.remote = remote } }
   private var home: XboxAccount.Home?
   var xboxMode: Bool { source == Self.xbox }
-  @Published var liveGame = UserDefaults.standard.string(forKey: "liveXboxGame") ?? ""
+  @Published var liveGame = UserDefaults.standard.string(forKey: "liveXboxGame") ?? "" {
+    didSet { UserDefaults.standard.set(liveGame,forKey:"liveXboxGame") }
+  }
   var xboxHybrid: Bool { xboxMode && mode == .hybrid }
   var gameTitle: String {
     xboxHybrid ? String(liveGame.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
@@ -83,9 +85,13 @@ import SwiftUI
     do { try XboxAccount.clear() } catch { status = remoteError(error) }
   }
   @Published var output: UInt32 = 0
-  enum Mode { case clips, hybrid, openAI }
-  @Published var timbreOnly = true
-  @Published var mode = Mode.clips
+  enum Mode:String { case clips, hybrid, openAI }
+  @Published var timbreOnly = UserDefaults.standard.object(forKey:"live.timbre") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(timbreOnly,forKey:"live.timbre") }
+  }
+  @Published var mode = Mode(rawValue:UserDefaults.standard.string(forKey:"live.mode") ?? "") ?? .clips {
+    didSet { UserDefaults.standard.set(mode.rawValue,forKey:"live.mode") }
+  }
   var ai: Bool { mode != .clips }
   private let base = Bundle.main.bundleURL.deletingLastPathComponent()
   @Published private(set) var library: [GamePack] = []
@@ -93,8 +99,16 @@ import SwiftUI
   @Published var loading = false
   @Published var transfer: Task<GamePack, Error>?
   var pendingPack: URL?
-  @Published var noisy = false
-  @Published var clipIndex = 0
+  @Published var noisy = false {
+    didSet { if let current { UserDefaults.standard.set(noisy,forKey:"demo.noise."+current.id) } }
+  }
+  @Published var clipIndex = 0 {
+    didSet {
+      if let current, let clip {
+        UserDefaults.standard.set([clip.bank,clip.id],forKey:"demo.clip."+current.id)
+      }
+    }
+  }
   @Published var demoIDs = [Int]()
   private var tracks: DialoguePack?
   var games: [String] { Array(Set(library.map { $0.info.game })).sorted() }
@@ -152,12 +166,14 @@ import SwiftUI
           if pack.info.format == 2 {
             let names = (try? FileManager.default.contentsOfDirectory(atPath:pack.folder.appendingPathComponent("source/Voice").path)) ?? []
             demoIDs = names.filter { $0.hasSuffix(".wav") }.compactMap { Int($0.dropLast(4)) }.filter { data.clips.indices.contains($0) }.sorted()
-            clipIndex = demoIDs.first ?? 0
           } else {
             demoIDs = Array(clips.indices)
-            clipIndex = clips.firstIndex { (try? pack.audio($0,"tests")) != nil } ?? 0
           }
-          noisy = false
+          let saved = UserDefaults.standard.stringArray(forKey:"demo.clip."+pack.id)
+          let restored = saved.flatMap { pair in demoIDs.first { [clips[$0].bank,clips[$0].id] == pair } }
+          clipIndex = restored ?? (pack.info.format == 2 ? demoIDs.first :
+            clips.firstIndex { (try? pack.audio($0,"tests")) != nil }) ?? 0
+          noisy = UserDefaults.standard.bool(forKey:"demo.noise."+pack.id)
           diagnostics = ""
           line = ""
           ready = true
@@ -213,6 +229,7 @@ import SwiftUI
   init() {
     chewie.gain = assistLevel
     refresh()
+    restoreSource()
     var address = Self.deviceAddress
     let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
       DispatchQueue.main.async { self?.refreshOutputs() }
@@ -231,6 +248,19 @@ import SwiftUI
       select(first)
     } else { status = "Добавь папку с пакетом озвучки" }
   }
+  private func applicationID(_ device:Endpoint) -> String? {
+    NSRunningApplication(processIdentifier:device.pid)?.bundleIdentifier
+  }
+  func chooseSource(_ id:UInt32) {
+    source = id
+    let app = inputs.first(where:{ $0.id == id }).flatMap(applicationID)
+    UserDefaults.standard.set(id == Self.xbox ? "xbox" : app.map { "app."+$0 } ?? "local",forKey:"gameDub.source")
+  }
+  private func restoreSource() {
+    guard let saved = UserDefaults.standard.string(forKey:"gameDub.source"), saved != "xbox" else { return }
+    let matches = inputs.filter { applicationID($0).map { "app."+$0 == saved } == true }
+    source = !ai && matches.count == 1 ? matches[0].id : 0
+  }
   func refresh() {
     inputs = HAL.sources()
     refreshOutputs()
@@ -242,6 +272,11 @@ import SwiftUI
       if !rooted && ARCOutput.handles(output) { output = 0 }
       refreshOutputs()
     }
+  }
+  func chooseOutput(_ id: UInt32) {
+    output = id
+    let uid = ARCOutput.handles(id) ? "lg.speech" : HAL.name(id,kAudioDevicePropertyDeviceUID)
+    UserDefaults.standard.set(uid,forKey:"gameDub.outputUID")
   }
   private func refreshOutputs() {
     chewie.microphones = ChewieMic.devices()
@@ -255,6 +290,11 @@ import SwiftUI
       }
       stop("Выход отключён. Выбери устройство и нажми «Запустить».")
       output = 0
+      return
+    }
+    if let uid = UserDefaults.standard.string(forKey:"gameDub.outputUID"),
+       let device = outputs.first(where:{ ARCOutput.handles($0.id) ? uid == "lg.speech" : HAL.name($0.id,kAudioDevicePropertyDeviceUID) == uid }) {
+      output = device.id
       return
     }
     let preferred = HAL.value(1, kAudioHardwarePropertyDefaultOutputDevice, UInt32(0)) ?? 0
@@ -341,7 +381,6 @@ import SwiftUI
         localHome: mode == .hybrid ? Bundle.main.bundleURL.deletingLastPathComponent() : nil, liveAI: mode == .hybrid,
         timbreOnly: timbreOnly, game: gameTitle)
       s.voiceLevel = voice
-      if xboxHybrid { UserDefaults.standard.set(gameTitle, forKey: "liveXboxGame") }
       (ai ? s.voice as AVAudioNode : s.dialogueBus as AVAudioNode).installTap(onBus:0,bufferSize:1024,format:nil) { [weak self,weak s] buffer,_ in
         guard let x = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
         var peak:Float = 0
@@ -426,7 +465,6 @@ struct Panel: View {
         return search.isEmpty || (clip.bank + " " + clip.id).localizedCaseInsensitiveContains(search)
       }, id: \.self) { index in
         Button {
-          model.noisy = false
           model.clipIndex = index
           browsing = false
         } label: {
@@ -556,7 +594,7 @@ struct Panel: View {
     VStack(alignment:.leading,spacing:14) {
       VStack(alignment:.leading,spacing:12) {
         HStack {
-          Picker("Источник", selection: $model.source) {
+          Picker("Источник", selection: Binding(get:{ model.source },set:{ model.chooseSource($0) })) {
             Text("Xbox Remote Play").tag(Model.xbox)
             Text("Локальный тест · записи пакета").tag(UInt32(0))
             if !model.ai { ForEach(model.inputs) { e in Text(e.name).tag(e.id) } }
@@ -578,7 +616,10 @@ struct Panel: View {
               model.discover()
             }.help("Найти доступные консоли Microsoft")
             if !model.consoles.isEmpty {
-              Picker("Консоль", selection: $model.selected) {
+              Picker("Консоль", selection: Binding(get:{ model.selected },set:{
+                model.selected = $0
+                UserDefaults.standard.set($0,forKey:"lastConsole")
+              })) {
                 ForEach(model.consoles) { c in Text(c.name).tag(c.id) }
               }.labelsHidden().help("Выбрать консоль для Remote Play")
             }
@@ -619,7 +660,7 @@ struct Panel: View {
     VStack(alignment:.leading,spacing:14) {
       Group {
         HStack {
-          Picker("Выход", selection: $model.output) {
+          Picker("Выход", selection: Binding(get:{ model.output },set:{ model.chooseOutput($0) })) {
             if model.output == 0 { Text("Выбери выход").tag(UInt32(0)) }
             ForEach(model.outputs) { e in Text(e.name).tag(e.id) }
           }.help("Куда выводить звук GameDub")
@@ -924,7 +965,7 @@ struct Panel: View {
       .onChange(of:model.running) { _,running in
         mixer = false
         model.compact = running
-        if running { settings = false }
+        // Keep an open settings sheet stable while Xbox finishes connecting.
       }
       .onChange(of:model.compact) { _,_ in mixer = false }
       .onChange(of:model.code) { _,code in if !code.isEmpty { show(1) } }
