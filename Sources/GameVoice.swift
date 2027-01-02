@@ -16,7 +16,8 @@ import SwiftUI
   @Published var verificationURL = URL(string: "https://microsoft.com/devicelogin")!
   @Published var busy = false
   private var login: Task<Void, Never>?
-  private var remote: Remote?
+  let chewie = Chewie()
+  private var remote: Remote? { didSet { chewie.remote = remote } }
   private var home: XboxAccount.Home?
   var xboxMode: Bool { source == Self.xbox }
   @Published var liveGame = UserDefaults.standard.string(forKey: "liveXboxGame") ?? ""
@@ -97,6 +98,10 @@ import SwiftUI
   @Published var demoIDs = [Int]()
   private var tracks: DialoguePack?
   var games: [String] { Array(Set(library.map { $0.info.game })).sorted() }
+  func featured(_ game:String) -> GamePack? {
+    let choices = library.filter { $0.info.game == game }
+    return choices.first { $0.cover != nil } ?? choices.first { $0.icon != nil } ?? choices.first
+  }
   var editions: [GamePack] { library.filter { $0.info.game == current?.info.game } }
   var clip: Clip? { clips.indices.contains(clipIndex) ? clips[clipIndex] : nil }
   var sample: URL? {
@@ -174,6 +179,7 @@ import SwiftUI
   @Published var running = false
   @Published var ready = false
   @Published var meter: Float = 0
+  @Published var dubMeter: Float = 0
   @Published var elapsed = 0
   private var timer: Timer?
   private var outputCheck: AVAudioEngine?
@@ -213,11 +219,16 @@ import SwiftUI
     refreshOutputs()
     if !xboxMode && !inputs.contains(where: { $0.id == source }) { source = 0 }
   }
+  @Published var rooted = UserDefaults.standard.bool(forKey:"lgRootConfirmed") {
+    didSet {
+      UserDefaults.standard.set(rooted,forKey:"lgRootConfirmed")
+      if !rooted && ARCOutput.handles(output) { output = 0 }
+      refreshOutputs()
+    }
+  }
   private func refreshOutputs() {
-    outputs = HAL.outputs() + [Endpoint(id: ARCOutput.id, name: ARCOutput.name + " (SSH)"),
-      Endpoint(id: ARCOutput.alsaID, name: ARCOutput.alsaName + " (SSH)"),
-      Endpoint(id: ARCOutput.speechID, name: ARCOutput.speechName),
-      Endpoint(id: ARCOutput.sshID, name: ARCOutput.sshName)]
+    outputs = HAL.outputs()
+    if rooted { outputs.append(Endpoint(id:ARCOutput.speechID,name:ARCOutput.speechName)) }
     guard !outputs.contains(where: { $0.id == output }) else { return }
     if output != 0 {
       stop("Выход отключён. Выбери устройство и нажми «Запустить».")
@@ -263,6 +274,9 @@ import SwiftUI
   }
   func start() {
     guard ready, !loading, let current, let matcher, !running, !busy else { return }
+    if ARCOutput.handles(output) && (!rooted || output != ARCOutput.speechID || !TVLink.validTarget) {
+      status = "Проверь адрес и подтверждение root в настройках выхода"; return
+    }
     guard !ai || xboxMode || source == 0 else { status = "Выбери Xbox или локальную запись"; return }
     if xboxMode
       && (home?.ticket.isFresh != true || home?.microsoft.isFresh != true || selected.isEmpty)
@@ -301,6 +315,16 @@ import SwiftUI
         localHome: mode == .hybrid ? Bundle.main.bundleURL.deletingLastPathComponent() : nil, liveAI: mode == .hybrid,
         timbreOnly: timbreOnly, game: gameTitle)
       if xboxHybrid { UserDefaults.standard.set(gameTitle, forKey: "liveXboxGame") }
+      s.voice.installTap(onBus:0,bufferSize:1024,format:nil) { [weak self,weak s] buffer,_ in
+        guard let x = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+        var peak:Float = 0
+        for i in stride(from:0,to:Int(buffer.frameLength),by:4) { peak = max(peak,abs(x[i])) }
+        let value = min(1,peak*1.8)
+        DispatchQueue.main.async { [weak self,weak s] in
+          guard let self, let s, self.session === s else { return }
+          self.dubMeter = max(value,self.dubMeter * 0.72)
+        }
+      }
       running = true
       recorded = false
       diagnostics = ""
@@ -326,6 +350,7 @@ import SwiftUI
     } catch { stop(error.localizedDescription) }
   }
   func stop(_ reason: String) {
+    chewie.stop()
     outputCheck?.stop()
     outputCheck = nil
     login?.cancel()
@@ -335,6 +360,8 @@ import SwiftUI
     remote?.stop()
     remote = nil
     timer?.invalidate()
+    if running { session?.voice.removeTap(onBus:0) }
+    dubMeter = 0
     session?.stop()
     if let session {
       diagnostics = session.diagnostics
@@ -353,6 +380,8 @@ struct Panel: View {
   @ObservedObject var updates: Updates
   @AppStorage("lgIPv4") private var lgIP = ""
   @State private var key = ""
+  @State private var showStats = false
+  @AppStorage("lgManual") private var manual = false
   @State private var tvRequest: TVLink.Pairing?
   @State private var tvCode=""
   @State private var pairing=false
@@ -361,6 +390,7 @@ struct Panel: View {
   @State private var deleteKey = false
   private var pairButton: some View {
     Button("Связать LG") {
+      guard model.rooted && TVLink.validTarget else { model.status = "Укажи локальный IPv4 телевизора"; return }
       tvCode = ""
       tvRequest = nil
       pairing = true
@@ -429,7 +459,53 @@ struct Panel: View {
   }
   var controls: some View {
     VStack(alignment: .leading, spacing: 12) {
-      VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing:6) {
+        ForEach(0..<4) { i in
+          Button { tab = i } label: {
+            Label(["Игры","Источник","Выход","Чуви"][i],systemImage:["square.grid.2x2","gamecontroller","hifispeaker","sparkles"][i])
+              .font(.system(size:16,weight:.semibold)).frame(maxWidth:.infinity,minHeight:44)
+              .foregroundStyle(tab == i ? ink : porcelain)
+              .background(tab == i ? amber : Color.white.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
+          }.buttonStyle(.plain)
+        }
+      }
+      Group {
+        switch tab {
+        case 0: gamesPage
+        case 1: sourcePage
+        case 2: outputPage
+        default: ChewieSettings(ai:model.chewie,running:model.running)
+        }
+      }.controlSize(.large).font(.system(size:15)).padding(18).frame(maxWidth:.infinity,alignment:.leading)
+        .background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:18))
+      if (tab == 1 || tab == 2) && !model.status.hasPrefix("Готово") { Text(model.status).lineLimit(2).foregroundStyle(.secondary) }
+    }.padding(20).frame(width:674)
+  }
+  @State private var tab = 0
+  @State private var filter = ""
+  private func show(_ index:Int) { tab = index; settings = true }
+  private var gamesPage: some View {
+    VStack(alignment:.leading,spacing:14) {
+      if model.mode == .clips {
+      HStack {
+        TextField("Искать среди игр",text:$filter)
+        Link("Каталог озвучек ↗",destination:URL(string:"https://github.com/shurshun/GameDub/blob/main/Catalog.md")!)
+      }
+      ScrollView {
+        LazyVGrid(columns:[GridItem(.adaptive(minimum:98))],spacing:12) {
+          ForEach(model.games.filter { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) },id:\.self) { game in
+            if let pack = model.featured(game) {
+              Button { model.select(pack) } label: {
+                VStack {
+                  Cover(pack:pack,width:76).padding(3).overlay(RoundedRectangle(cornerRadius:12).stroke(model.current?.info.game == game ? amber : .clear,lineWidth:2))
+                  Text(game).font(.headline).lineLimit(1)
+                }
+              }.buttonStyle(.plain).help(game)
+            }
+          }
+        }.padding(4)
+      }.frame(height:155)
+      }
         if model.xboxHybrid {
           TextField("Название игры для перевода (необязательно)", text: $model.liveGame)
             .accessibilityLabel("Игра для Live")
@@ -441,7 +517,7 @@ struct Panel: View {
                   .clipShape(RoundedRectangle(cornerRadius:5))
               }
               Picker("Игра",selection:Binding(get:{ current.info.game },set:{ game in
-                if let pack = model.library.first(where:{ $0.info.game == game }) { model.select(pack) }
+                if let pack = model.featured(game) { model.select(pack) }
               })) {
                 ForEach(model.games,id: \.self) { Text($0).tag($0) }
               }
@@ -476,11 +552,19 @@ struct Panel: View {
           Text("Live · Гибрид").tag(Model.Mode.hybrid)
           Text("OpenAI · аудио").tag(Model.Mode.openAI)
         }.pickerStyle(.segmented)
+        Text(model.mode == .clips ? "Сопоставляет звук игры с готовыми репликами пакета. Работает без облачного перевода." : model.mode == .hybrid ? "Mac распознаёт и озвучивает речь. OpenAI переводит текст с учётом контекста." : "Передаёт звук игры в OpenAI для потокового перевода. Требуется отдельный API-ключ.")
+          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         if model.mode == .openAI || model.mode == .hybrid { aiOptions }
+
         if model.mode == .hybrid {
           Toggle("Только тембр", isOn: $model.timbreOnly)
             .help("Использовать тембр персонажа без копирования английской интонации. Выключи для режима 0.8.")
         }
+    }.disabled(locked)
+  }
+  private var sourcePage: some View {
+    VStack(alignment:.leading,spacing:14) {
+      VStack(alignment:.leading,spacing:12) {
         HStack {
           Picker("Источник", selection: $model.source) {
             Text("Xbox Remote Play").tag(Model.xbox)
@@ -527,21 +611,7 @@ struct Panel: View {
           Text("Весь звук выбранного процесса, включая его вкладки.").font(.caption)
             .foregroundStyle(.secondary)
         }
-        HStack {
-          Picker("Выход", selection: $model.output) {
-            if model.output == 0 { Text("Выбери выход").tag(UInt32(0)) }
-            ForEach(model.outputs) { e in Text(e.name).tag(e.id) }
-          }
-          if model.output != 0 && !ARCOutput.handles(model.output) {
-            Button("Проверить звук") { model.checkOutput() }
-          }
-        }
-      }.disabled(model.running || model.busy || model.loading)
-      if updates.pending { Text("Обновление установится после Stop.").font(.caption) }
-      if !model.running && !model.busy && ARCOutput.handles(model.output) {
-        TextField("IPv4 телевизора LG (автопоиск для режима «Только реплики»)", text: $lgIP)
-          .textFieldStyle(.roundedBorder)
-      }
+      }.disabled(locked)
       if !model.code.isEmpty {
         VStack(alignment:.leading) {
           HStack {
@@ -552,6 +622,43 @@ struct Panel: View {
           }
           Text(model.verificationURL.absoluteString).font(.caption).textSelection(.enabled)
         }
+      }
+    }
+  }
+  private var outputPage: some View {
+    VStack(alignment:.leading,spacing:14) {
+      Group {
+        HStack {
+          Picker("Выход", selection: $model.output) {
+            if model.output == 0 { Text("Выбери выход").tag(UInt32(0)) }
+            ForEach(model.outputs) { e in Text(e.name).tag(e.id) }
+          }
+          if model.output != 0 && !ARCOutput.handles(model.output) {
+            Button("Проверить звук") { model.checkOutput() }
+          }
+        }
+      }.disabled(locked)
+      HStack {
+        Toggle("Подтверждаю, что на моём LG webOS есть root",isOn:$model.rooted)
+          .disabled(locked)
+        Spacer()
+        Button("Инструкция LG") {
+          if let folder = Bundle.main.resourceURL?.appendingPathComponent("LG") {
+            NSWorkspace.shared.open(folder.appendingPathComponent("Setup.txt"))
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
+          }
+        }
+      }
+      if model.rooted {
+        HStack {
+          Picker("Адрес LG",selection:$manual) {
+            Text("Автопоиск").tag(false)
+            Text("Вручную").tag(true)
+          }.pickerStyle(.segmented)
+          if manual { TextField("IPv4 телевизора",text:$lgIP).frame(width:175) }
+        }.disabled(locked)
+        if manual && !TVLink.validTarget { Text("Укажи локальный IPv4, например 192.168.1.20").foregroundStyle(amber) }
+        if model.output != ARCOutput.speechID { Button("Выбрать LG · только озвучка") { model.output = ARCOutput.speechID }.disabled(locked) }
       }
       if !model.running && !model.busy && model.output == ARCOutput.speechID {
         HStack {
@@ -587,24 +694,25 @@ struct Panel: View {
             }
           } else {
             pairButton
-            Text("Без SSH · при первом подключении").font(.caption)
+            Text("Нужен приёмник GameDub на LG").font(.caption)
           }
         }.disabled(pairing)
       }
       if !model.running && ARCOutput.handles(model.output) {
-        Text(model.output == ARCOutput.speechID
-          ? (model.ai ? "На LG только перевод · оригинал по HDMI, если подключён Xbox" : "Игра по HDMI · только русские реплики без дорожек роликов")
-          : "Весь микс через LG · \(ARCOutput.host) · Stop вернёт звук HDMI")
+        Text("На LG идут только реплики. Игра звучит напрямую по HDMI.").foregroundStyle(.secondary)
           .font(.caption).foregroundStyle(.secondary)
       }
       Divider()
       VStack(spacing: 9) {
-        volume("Оригинал", $model.original)
-          .disabled(model.output == ARCOutput.speechID)
+        if model.output != ARCOutput.speechID { volume("Игра", $model.original) }
         volume("Озвучка", $model.voice)
-        volume("Фон во время речи", $model.duck)
-          .disabled(model.output == ARCOutput.speechID)
+        if model.output != ARCOutput.speechID { volume("Игра во время реплик", $model.duck) }
       }
+    }
+  }
+  private var diagnostics: some View {
+    VStack(alignment:.leading) {
+      if updates.pending { Text("Обновление установится после Stop.").font(.caption) }
       VStack(alignment: .leading, spacing: 10) {
         HStack {
           Circle().fill(model.playing ? gold : model.running ? .mint : .gray).frame(
@@ -636,9 +744,8 @@ struct Panel: View {
       if model.running || model.busy {
         Button("Стоп") { model.stop("Остановлено") }
       }
-    }.padding(20).frame(width:570)
+    }
   }
-
   @State private var settings = false
   @State private var credits = false
   @State private var mixer = false
@@ -654,6 +761,9 @@ struct Panel: View {
   }
   private var titleBar: some View {
     ZStack {
+      if model.running {
+        HStack { ChewieToggle(ai:model.chewie); Spacer() }.padding(.leading,68)
+      }
       HStack {
         Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:28,height:28)
         Text("GameDub").font(.headline)
@@ -661,29 +771,13 @@ struct Panel: View {
       }
       HStack(spacing:14) {
         Spacer()
-        if !mini {
-          Link(destination:URL(string:"https://github.com/shurshun/GameDub/blob/main/Catalog.md")!) {
-            Label("Каталог озвучек", systemImage:"arrow.up.right.square")
-              .font(.headline).foregroundStyle(ink).padding(.horizontal,12).frame(height:34)
-              .background(porcelain,in:RoundedRectangle(cornerRadius:10))
-          }.fixedSize().accessibilityLabel("Каталог озвучек").help("Открыть каталог на GitHub")
-          Menu("Пакеты") {
-            Button("Установить пакет…") { model.choosePackage() }
-            Button("Экспортировать пакет…") { model.exportPackage() }.disabled(model.current == nil)
-            Button("Добавить папку…") { model.addPack() }
-          }.fixedSize().disabled(locked)
-          Menu("Промпт") {
-            Button("Скопировать промпт") { model.copyPrompt() }
-            Link("Открыть на GitHub",destination:URL(string:"https://github.com/shurshun/GameDub/blob/main/Prepare.md")!)
-          }.fixedSize()
-        }
         if model.running {
           Button { model.compact.toggle() } label: {
             Image(systemName:mini ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
           }.help(mini ? "Витрина" : "Мини-плеер")
         }
-        Button { settings = true } label: { Image(systemName:"gearshape").font(.title3) }
-          .accessibilityLabel("Настройки").keyboardShortcut(",",modifiers:.command)
+        if mini { Button { settings = true } label: { Image(systemName:"gearshape").font(.title3) }
+          .accessibilityLabel("Настройки").keyboardShortcut(",",modifiers:.command) }
       }.menuStyle(.borderlessButton).fixedSize(horizontal:false,vertical:true).buttonStyle(.plain)
     }.padding(.horizontal,20).frame(height:52)
   }
@@ -693,7 +787,7 @@ struct Panel: View {
       if model.running || model.busy {
         Button { model.stop("Остановлено") } label: { Label("Стоп",systemImage:"stop.fill").actionStyle() }
       } else {
-        Button { model.start() } label: { Label("Запустить",systemImage:"play.fill").actionStyle() }
+        Button { model.start() } label: { Label("Запустить озвучку",systemImage:"play.fill").actionStyle() }
           .disabled(locked || !model.ready || model.output == 0 || (model.ai && !key.isEmpty))
       }
       if !model.ai && model.current != nil {
@@ -709,7 +803,7 @@ struct Panel: View {
     ZStack(alignment:.leading) {
       if let banner = model.current?.banner, !model.ai {
         Image(decorative:banner,scale:1).resizable().scaledToFill()
-          .frame(width:1000,height:389,alignment:.trailing).clipped()
+          .frame(width:690,height:393,alignment:.trailing).clipped()
       }
       LinearGradient(colors:[ink,ink.opacity(0.83),ink.opacity(0.06)],startPoint:.leading,endPoint:.trailing)
       LinearGradient(colors:[.clear,ink],startPoint:.center,endPoint:.bottom)
@@ -735,7 +829,7 @@ struct Panel: View {
             Text("·  \(pack.countLabel)")
           }.font(.title3)
         } else if model.ai {
-          Button("Настройки перевода…") { settings = true }
+          Button("Настройки перевода…") { show(0) }
         } else {
           Button("Установить пакет…") { model.choosePackage() }.disabled(locked)
         }
@@ -746,11 +840,11 @@ struct Panel: View {
           if let transfer = model.transfer { Button("Отменить") { transfer.cancel() } }
         }.foregroundStyle(.secondary)
       }.frame(width:620,alignment:.leading).padding(.leading,38)
-    }.frame(width:1000,height:389).clipped()
+    }.frame(width:690,height:393).clipped()
   }
   private var mixButton: some View {
     Button { mixer.toggle() } label: {
-      Image(systemName:"slider.horizontal.3").font(.title2).frame(width:42,height:42)
+      Image(systemName:"slider.horizontal.3").font(.title2).frame(width:48,height:48)
         .background(.white.opacity(0.09),in:RoundedRectangle(cornerRadius:11))
     }.buttonStyle(.plain).accessibilityLabel("Микшер")
       .popover(isPresented:Binding(get:{ mixer && !mini },set:{ mixer = $0 })) { Mixer(model:model) }
@@ -758,43 +852,65 @@ struct Panel: View {
   private var shelf: some View {
     HStack(spacing:18) {
       ScrollView(.horizontal,showsIndicators:false) {
-        HStack(spacing:12) {
+        LazyHStack(spacing:16) {
           ForEach(model.games,id:\.self) { game in
-            if let pack = model.library.first(where:{ $0.info.game == game }) {
+            if let pack = model.featured(game) {
               Button { model.select(pack) } label: {
-                Cover(pack:pack,width:68).padding(3)
+                Cover(pack:pack,width:119).padding(3)
                   .overlay(RoundedRectangle(cornerRadius:12).stroke(model.current?.info.game == game ? amber : .clear,lineWidth:2))
               }.help(game)
             }
           }
           Button { model.choosePackage() } label: {
-            Image(systemName:"plus").font(.title).frame(width:66,height:102)
+            Image(systemName:"plus").font(.title).frame(width:119,height:178)
               .overlay(RoundedRectangle(cornerRadius:10).stroke(.secondary,style:StrokeStyle(dash:[5])))
           }.accessibilityLabel("Установить пакет")
         }.padding(3)
-      }.buttonStyle(.plain).frame(width:288).disabled(locked || model.xboxHybrid)
-      Divider().frame(height:92)
-      VStack(alignment:.leading,spacing:9) {
-        Text("Источник").foregroundStyle(.secondary)
-        Menu(sourceName) {
-          Button("Xbox Remote Play") { model.source = Model.xbox }
-          ForEach(model.consoles) { c in Button(c.name) { model.source = Model.xbox; model.selected = c.id } }
-          Button("Локальный тест…") { model.source = 0; settings = true }
-          if !model.ai { ForEach(model.inputs) { e in Button(e.name) { model.source = e.id } } }
-          Button("Обновить") { model.refresh() }
-        }.disabled(locked)
-        Button(model.xboxMode ? "Подключение Xbox…" : "Настроить…") { settings = true }.buttonStyle(.plain).foregroundStyle(amber)
-      }
-      Image(systemName:"arrow.right").foregroundStyle(.secondary)
-      VStack(alignment:.leading,spacing:9) {
-        Text("Выход").foregroundStyle(.secondary)
-        Menu(destination) {
-          ForEach(model.outputs) { e in Button(e.name) { model.output = e.id } }
-        }.disabled(locked)
-        Button(model.output == ARCOutput.speechID ? "Только реплики" : "Оригинал и озвучка") { settings = true }.buttonStyle(.plain).foregroundStyle(amber)
-      }
-      mixButton
-    }.padding(.horizontal,28).frame(width:1000,height:148).background(.white.opacity(0.035))
+      }.buttonStyle(.plain).disabled(locked || model.xboxHybrid)
+      Button { show(0) } label: {
+        VStack(spacing:14) {
+          Image(systemName:"square.grid.2x2").font(.largeTitle)
+          Text("Все игры").font(.title3.bold())
+        }.frame(width:115,height:178).background(.white.opacity(0.09),in:RoundedRectangle(cornerRadius:16))
+      }.buttonStyle(.plain)
+    }.padding(.horizontal,24).frame(width:690,height:210)
+  }
+  private func device(_ name:String,_ label:String,_ symbol:String,_ index:Int) -> some View {
+    Button { show(index) } label: {
+      HStack(spacing:15) {
+        Image(systemName:symbol).font(.system(size:39)).symbolRenderingMode(.hierarchical).frame(width:60)
+        VStack(alignment:.leading,spacing:7) {
+          Text(label).foregroundStyle(.secondary)
+          Text(name).font(.system(size:17,weight:.semibold)).lineLimit(2)
+        }
+        Spacer(minLength:0)
+        Image(systemName:"chevron.right").foregroundStyle(.secondary)
+      }.padding(14).frame(height:104).background(.white.opacity(0.075),in:RoundedRectangle(cornerRadius:16))
+        .overlay(RoundedRectangle(cornerRadius:16).stroke(.white.opacity(0.13)))
+    }.buttonStyle(.plain)
+  }
+  private func level(_ label:String,_ amount:Binding<Float>) -> some View {
+    VStack(spacing:4) {
+      HStack { Text(label); Spacer(); Text("\(Int((amount.wrappedValue*100).rounded()))%").foregroundStyle(amber).monospacedDigit() }
+      Slider(value:amount,in:0...1).accessibilityLabel(label).controlSize(.large)
+    }.font(.system(size:16,weight:.medium))
+  }
+  private var inspector: some View {
+    VStack(alignment:.leading,spacing:10) {
+      Text("Подключение").font(.system(size:26,weight:.bold)).padding(.bottom,4)
+      device(sourceName,"Источник",model.xboxMode ? "gamecontroller.fill" : "waveform",1)
+      device(destination,"Выход",ARCOutput.handles(model.output) ? "tv" : destination.lowercased().contains("airpods") ? "airpodspro" : "hifispeaker.2.fill",2)
+      Text("Баланс").font(.title.bold()).padding(.top,10)
+      if model.output == ARCOutput.speechID { Text("Игра напрямую по HDMI").foregroundStyle(.secondary) }
+      else { level("Игра",$model.original) }
+      level("Озвучка",$model.voice)
+      if model.output != ARCOutput.speechID { level("Игра во время реплик",$model.duck) }
+      Spacer()
+      Button { show(0) } label: {
+        Label("Настройки",systemImage:"gearshape").font(.system(size:17,weight:.semibold))
+          .frame(maxWidth:.infinity,minHeight:50).background(.white.opacity(0.09),in:RoundedRectangle(cornerRadius:13))
+      }.buttonStyle(.plain).keyboardShortcut(",",modifiers:.command)
+    }.padding(20).frame(width:310,height:655).background(LinearGradient(colors:[Color(red:0.15,green:0.21,blue:0.25),ink],startPoint:.topLeading,endPoint:.bottomTrailing))
   }
   private var player: some View {
     VStack(spacing:14) {
@@ -805,7 +921,7 @@ struct Panel: View {
         VStack(alignment:.leading,spacing:7) {
           Text(model.gameTitle.isEmpty ? "Live" : model.gameTitle).font(.title2.bold())
           if model.ai { Text(model.mode == .hybrid ? "Live · Гибрид" : "OpenAI · аудио") }
-          else { Button(model.current?.info.author ?? "Об озвучке") { credits = true }.buttonStyle(.plain).foregroundStyle(amber) }
+          else { Button(model.current?.info.author ?? "Об озвучке") { credits = true }.buttonStyle(.plain).foregroundStyle(amber).font(.system(size:14,weight:.medium)) }
           Text(sourceName + " → " + destination).foregroundStyle(.secondary).lineLimit(2)
           if model.output == ARCOutput.speechID { Text("Только реплики").font(.caption) }
         }.lineLimit(1)
@@ -816,7 +932,7 @@ struct Panel: View {
       }
       HStack {
         Text(String(format:"%02d:%02d",model.elapsed/60,model.elapsed%60)).monospacedDigit()
-        LevelHistory(meter:model.meter)
+        LevelHistory(meter:model.meter,dub:model.dubMeter)
       }
       HStack {
         Label("Озвучка",systemImage:"speaker.wave.2.fill")
@@ -829,19 +945,33 @@ struct Panel: View {
   }
   var body: some View {
     VStack(spacing:0) {
-      titleBar
-      if mini { player } else { hero; shelf }
+      if mini { titleBar; player } else {
+        HStack(spacing:0) {
+          VStack(spacing:0) { titleBar; hero; shelf }.frame(width:690)
+          inspector
+        }
+      }
+      if model.running { ChewieBar(ai:model.chewie,compact:mini) }
     }.frame(width:mini ? 540 : 1000).background(ink).preferredColorScheme(.dark).tint(amber)
+      .overlay { ChewieEdge(ai:model.chewie) }
+      .onChange(of:model.gameTitle,initial:true) { _,game in
+        if model.chewie.game != game && model.chewie.visible { model.chewie.stop() }
+        model.chewie.game = game
+      }
       .sheet(isPresented:$credits) { if let pack = model.current { Credits(pack:pack) } }
       .sheet(isPresented:$settings) {
         VStack {
           HStack {
             Text("Настройки").font(.title2.bold())
             Spacer()
-            Button("Проверить обновления…") { updates.check() }.disabled(locked || !updates.canCheck)
+            Button("Диагностика") { showStats = true }.popover(isPresented:$showStats) { diagnostics.padding().frame(width:450) }
+            Button("Проверить обновления…") { settings = false; DispatchQueue.main.async { updates.check() } }.disabled(locked || !updates.canCheck)
             Button("Готово") { settings = false }.keyboardShortcut(.cancelAction)
           }.padding([.top,.horizontal],18)
-          ScrollView { controls }.frame(width:590,height:530)
+          controls.frame(width:680,height:550,alignment:.top)
+            .onChange(of:lgIP) { tvRequest = nil; tvCode = "" }
+            .onChange(of:manual) { tvRequest = nil; tvCode = "" }
+            .onChange(of:model.rooted) { tvRequest = nil; tvCode = "" }
         }.background(ink).preferredColorScheme(.dark)
       }
       .onChange(of:model.running) { _,running in
@@ -850,14 +980,14 @@ struct Panel: View {
         if running { settings = false }
       }
       .onChange(of:model.compact) { _,_ in mixer = false }
-      .onChange(of:model.code) { _,code in if !code.isEmpty { settings = true } }
+      .onChange(of:model.code) { _,code in if !code.isEmpty { show(1) } }
       .onChange(of:model.mode) { _,mode in
         key = ""
         if mode != .clips && !model.xboxMode { model.source = 0 }
         model.status = model.ai ? "Настрой перевод перед запуском" : "Готово"
         model.line = ""
         model.diagnostics = ""
-        if model.ai { settings = true }
+        if model.ai { show(0) }
       }
       .onAppear { Launcher.observeReopen(openWindow) }
       .onDisappear { model.stop("Остановлено") }

@@ -137,7 +137,7 @@ final class ARCOutput {
   static let alsaID = UInt32.max - 3
   static let alsaName = "LG TV → Sony ARC · ALSA"
   static let speechID = UInt32.max - 4
-  static let speechName = "LG TV → Sony ARC · Только реплики"
+  static let speechName = "LG webOS · Только озвучка"
   static func handles(_ id: UInt32) -> Bool {
     [Self.id, sshID, alsaID, speechID].contains(id)
   }
@@ -171,9 +171,9 @@ final class ARCOutput {
     if !firstSound { return speechOnly ? "LG · жду реплику · игра по HDMI" : "LG · жду звук" }
     if let udp {
       let mode = speechOnly ? "Только реплики · UDP" : (direct ? "UDP → ALSA" : "UDP")
-      return "LG → Sony ARC · \(mode) · 48 кГц · \(udp.sent / 200) с · срывов \(underruns)\nПотери пакетов \(missing) · пропусков на Mac \(udp.dropped) · пауза до \(longestGap) мс"
+      return "LG webOS · \(mode) · 48 кГц · \(udp.sent / 200) с · срывов \(underruns)\nПотери пакетов \(missing) · пропусков на Mac \(udp.dropped) · пауза до \(longestGap) мс"
     }
-    return "LG → Sony ARC · SSH · 48 кГц · \(writer.bytesSent / 192000) с · срывов \(underruns) · пауза до \(longestGap) мс"
+    return "LG webOS · SSH · 48 кГц · \(writer.bytesSent / 192000) с · срывов \(underruns) · пауза до \(longestGap) мс"
       + (writer.retries > 0 ? "\nSSH · повторов записи \(writer.retries) · пропущено \(writer.skippedFrames / 48) мс" : "")
   }
 

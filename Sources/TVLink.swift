@@ -127,11 +127,23 @@ final class TVLink {
         recvfrom(fd, &bytes, 128, 0, $0, &len)
       }
     }
-    guard n > 0, r.sin_port == Self.port.bigEndian else { return nil }
+    guard n > 0, r.sin_port == Self.port.bigEndian, targetHost.isEmpty || r.sin_addr.s_addr == inet_addr(targetHost) else { return nil }
     return Data(bytes.prefix(n))
   }
 
+  static var target:String {
+    UserDefaults.standard.bool(forKey:"lgManual") ? (UserDefaults.standard.string(forKey:"lgIPv4") ?? "").trimmingCharacters(in:.whitespacesAndNewlines) : ""
+  }
+  static var validTarget:Bool {
+    guard UserDefaults.standard.bool(forKey:"lgManual") else { return true }
+    var addr = in_addr()
+    guard inet_pton(AF_INET,target,&addr) == 1 else { return false }
+    let ip = UInt32(bigEndian:addr.s_addr)
+    return (ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8) && ip & 255 != 255 && ip & 255 != 0
+  }
+  private let targetHost:String
   let fd:Int32
+
   private var hello=Data(), auth=Data()
   private var started=0.0, retried=0.0
   private var back:SymmetricKey?
@@ -141,6 +153,8 @@ final class TVLink {
   private var highest=0
   static let port:UInt16=47932
   init() throws {
+    guard UserDefaults.standard.bool(forKey:"lgRootConfirmed"), Self.validTarget else { throw Failure("LG · проверь root и IPv4") }
+    targetHost = Self.target
     fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP)
     var yes:Int32=1
     guard fd>=0,fcntl(fd,F_SETFL,O_NONBLOCK)==0,
@@ -150,9 +164,9 @@ final class TVLink {
   private func discover(_ bytes:Data) throws {
     var ok=false
     var hosts = Set<String>()
-    if !ARCOutput.host.isEmpty { hosts.insert(ARCOutput.host) }
+    if !targetHost.isEmpty { hosts.insert(targetHost) }
     var list: UnsafeMutablePointer<ifaddrs>?
-    if getifaddrs(&list) == 0, let first = list {
+    if targetHost.isEmpty, getifaddrs(&list) == 0, let first = list {
       defer { freeifaddrs(first) }
       var cursor = list
       while let entry = cursor {
@@ -193,7 +207,7 @@ final class TVLink {
         recvfrom(fd,&bytes,128,0,$0,&len)
       }}
       if n<0 {break}
-      guard r.sin_port==Self.port.bigEndian else {continue}
+      guard r.sin_port==Self.port.bigEndian, targetHost.isEmpty || r.sin_addr.s_addr == inet_addr(targetHost) else {continue}
       let packet=Data(bytes.prefix(n))
       if session==nil {
         guard n==48 else {continue}

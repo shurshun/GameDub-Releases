@@ -140,6 +140,7 @@ final class Session {
       live.fail = { [weak self] message in self?.onEnd(message) }
     }
     if ARCOutput.handles(output) {
+      guard output == ARCOutput.speechID, UserDefaults.standard.bool(forKey:"lgRootConfirmed") else { throw Failure("Выход LG недоступен") }
       let link = ARCOutput(output: output)
       try link.open(Bundle.main.resourceURL?.appendingPathComponent("Library") ?? root)
       arc = link

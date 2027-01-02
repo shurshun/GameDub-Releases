@@ -30,15 +30,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.0.1</string>
+	<string>2.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>42</string>
+	<string>46</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.2</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Распознавание реплик BioShock по звуку выбранного процесса на этом Mac.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Приём игрового звука Xbox и поиск телевизора LG для озвучки.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Чуви распознаёт обращение и вопрос на этом Mac. Включается отдельно от игрового звука.</string>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
