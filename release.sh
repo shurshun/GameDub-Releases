@@ -23,15 +23,18 @@ prepare() {
   mkdir "$d"
   zsh build.sh "$d/image"
   package
+  submit
 }
 package() {
   [[ "$(ls -A "$d/image")" == GameDub.app ]]
   [[ "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" == "$build" ]]
   codesign --verify --deep --strict "$app"
-  if find "$app" \( -name Packs -o -name '*.wav' -o -name '*.log' -o -name '*.key' -o -name '*.known_hosts' -o -name '*.pem' \) | grep .; then return 1; fi
-  if LC_ALL=C grep -ralE '/Users/|BEGIN [A-Z ]*PRIVATE KEY|ssh-ed25519 |gh[pousr]_[a-zA-Z0-9]{36}|sk-proj-[a-zA-Z0-9_-]{40}' "$app"; then return 1; fi
-  hdiutil create -quiet -fs APFS -format UDZO -volname "GameDub $version" -srcfolder "$d/image" "$image"
+  ruby Tools/CheckImage.rb "$app"
+  zsh Tools/BuildDMG.sh "$app" "$image"
   codesign --timestamp --sign "$identity" "$image"
+}
+submit() {
+  codesign --verify --strict "$image"
   xcrun notarytool submit "$image" --keychain-profile GameDub --keychain "$kc" --output-format json >"$d/submission.json"
   notarize
 }
@@ -80,7 +83,7 @@ publish() {
   gh release edit "$tag" -R "$repo" --draft=false --latest
 }
 case "${1:-all}" in
-  prepare|package|notarize|feed|publish) "$1" ;;
+  prepare|package|submit|notarize|feed|publish) "$1" ;;
   all) prepare; publish ;;
-  *) echo 'Usage: zsh release.sh [prepare|notarize|feed|publish]' >&2; exit 2 ;;
+  *) echo 'Usage: zsh release.sh [prepare|package|submit|notarize|feed|publish]' >&2; exit 2 ;;
 esac
