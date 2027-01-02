@@ -36,3 +36,8 @@
 !/Tools/SignRuntime.sh
 !/Local/assistant-requirements.txt
 !/Tools/EmbedRuntime.sh
+
+!/Tools/dmg.py
+!/Tools/dmg-requirements.txt
+!/Tools/BuildDMG.sh
+!/Tools/CheckImage.rb
