@@ -1,0 +1,121 @@
+import SwiftUI
+
+let ink = Color(red:0.055, green:0.086, blue:0.16)
+let amber = Color(red:1,green:0.55,blue:0.14)
+let porcelain = Color(red:1,green:0.94,blue:0.86)
+
+extension GamePack {
+  var countLabel: String {
+    let n = info.count
+    let word: String
+    switch (n % 100, n % 10) {
+    case (11...14,_): word = "реплик"
+    case (_,1): word = "реплика"
+    case (_,2...4): word = "реплики"
+    default: word = "реплик"
+    }
+    return n.formatted(.number.locale(Locale(identifier:"ru_RU"))) + " " + word
+  }
+}
+
+struct Cover: View {
+
+  let pack: GamePack
+  let width: CGFloat
+  var body: some View {
+    ZStack {
+      if let image = pack.cover ?? pack.icon {
+        Image(decorative:image,scale:1).resizable().scaledToFill()
+      } else {
+        Text(String(pack.info.game.prefix(2))).font(.title.bold())
+      }
+    }.frame(width:width,height:width*1.5).background(.white.opacity(0.1))
+      .clipShape(RoundedRectangle(cornerRadius:9)).accessibilityLabel(pack.info.game)
+  }
+}
+
+struct Credits: View {
+  let pack: GamePack
+  @Environment(\.dismiss) var dismiss
+  var body: some View {
+    VStack(alignment:.leading,spacing:18) {
+      HStack {
+        Text("Об озвучке").font(.title.bold())
+        Spacer()
+        Button { dismiss() } label: { Image(systemName:"xmark.circle.fill") }
+          .keyboardShortcut(.cancelAction).buttonStyle(.plain).accessibilityLabel("Закрыть")
+      }
+      HStack(spacing:20) {
+        Cover(pack:pack,width:88)
+        VStack(alignment:.leading,spacing:8) {
+          Text(pack.info.game).font(.title2.bold())
+          Text(pack.info.edition)
+          Text("\(pack.info.sourceLanguage.uppercased()) → \(pack.info.targetLanguage.uppercased())   ·   \(pack.countLabel)").foregroundStyle(.secondary)
+        }
+      }
+      Divider()
+      LabeledContent("Автор проекта",value:pack.info.author ?? "Не указан")
+      LabeledContent("Исходная озвучка",value:[pack.info.sourceName,pack.info.sourceVersion].compactMap{$0}.joined(separator:" · ").nonEmpty ?? "Не указана")
+      LabeledContent("Версия пакета GameDub",value:pack.info.version)
+      if let license = pack.license {
+        DisclosureGroup("Лицензия") {
+          ScrollView { Text(verbatim:(try? String(contentsOf:license,encoding:.utf8)) ?? "Не удалось прочитать текст").textSelection(.enabled) }.frame(height:90)
+        }
+      }
+      if let url = pack.info.project {
+        Link(destination:url) {
+          Label("Открыть страницу проекта",systemImage:"arrow.up.right.square").actionStyle()
+        }.help(url.absoluteString)
+        Text(url.host ?? "").foregroundStyle(.secondary).font(.caption)
+      }
+    }.padding(28).frame(width:536).background(ink).preferredColorScheme(.dark)
+  }
+}
+private extension String {
+  var nonEmpty: String? { isEmpty ? nil : self }
+}
+extension View {
+  func actionStyle() -> some View {
+    font(.system(size:16,weight:.semibold)).foregroundStyle(ink)
+      .padding(.horizontal,22).frame(height:46).background(amber.gradient,in:RoundedRectangle(cornerRadius:13))
+  }
+}
+struct LevelHistory: View {
+  let meter: Float
+  @State private var history = Array(repeating:Float(0),count:68)
+  var body: some View {
+    Canvas { context,size in
+      let step = size.width / CGFloat(history.count)
+      for (i,value) in history.enumerated() {
+        let h = max(2,size.height * CGFloat(min(1,max(0,value))))
+        let bar = CGRect(x:CGFloat(i)*step,y:(size.height-h)/2,width:step*0.56,height:h)
+        context.fill(Path(roundedRect:bar,cornerRadius:2),with:.color(amber))
+      }
+    }.frame(height:34).onReceive(Timer.publish(every:0.08,on:.main,in:.common).autoconnect()) { _ in
+      history.removeFirst()
+      history.append(meter)
+    }.accessibilityLabel("Входной сигнал")
+  }
+}
+struct Mixer: View {
+  @ObservedObject var model: Model
+  func channel(_ name:String, _ level:Binding<Float>) -> some View {
+    VStack(spacing:9) {
+      Text(name).font(.headline)
+      Slider(value:level,in:0...1).frame(width:116).rotationEffect(.degrees(-90))
+        .frame(width:44,height:125).accessibilityLabel(name)
+      Text("\(Int((level.wrappedValue*100).rounded()))%").monospacedDigit()
+    }.frame(maxWidth:.infinity)
+  }
+  var body: some View {
+    let hdmi = model.output == ARCOutput.speechID
+    VStack {
+      HStack {
+        channel("Оригинал",$model.original).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
+        channel("Озвучка",$model.voice)
+        channel("Фон при речи",$model.duck).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
+      }
+      if hdmi { Text("Оригинал идёт по HDMI. Громкость регулируется на телевизоре.").font(.caption) }
+    }.padding(16).frame(width:510).background(ink)
+  }
+}

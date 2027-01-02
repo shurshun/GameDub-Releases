@@ -1,0 +1,11 @@
+[project]
+name = "gamevoice-local"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["faster-whisper>=1.1,<2", "sentencepiece>=0.2,<0.3", "numpy>=1.26,<3"]
+[dependency-groups]
+convert = ["transformers>=4.49,<5","torch==2.9.1","sacremoses"]
+live = ["mlx-audio==0.6.13"]
+
+[tool.uv]
+conflicts = [[{group="live"}, {group="convert"}]]
