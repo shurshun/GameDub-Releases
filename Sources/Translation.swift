@@ -1,3 +1,4 @@
+import LocalAuthentication
 import AVFoundation
 import Security
 
@@ -7,7 +8,19 @@ enum TranslationKey {
     kSecAttrService as String: "local.gamevoice.bioshock.openai",
     kSecAttrAccount as String: "translation"
   ]
-  static func read() throws -> String {
+  private static func lookup(_ admin:Bool) -> [String:Any] {
+    var q=query
+    if admin { q[kSecAttrAccount as String]="costs-admin" }
+    return q
+  }
+  static func status(_ admin:Bool=false) -> OSStatus {
+    var q=lookup(admin)
+    let context=LAContext();context.interactionNotAllowed=true; q[kSecUseAuthenticationContext as String]=context
+    return SecItemCopyMatching(q as CFDictionary,nil)
+  }
+  static func read(_ admin:Bool=false) throws -> String {
+    let query=lookup(admin)
+
     var q = query
     q[kSecReturnData as String] = true
     var item: CFTypeRef?
@@ -19,7 +32,8 @@ enum TranslationKey {
     }
     return key
   }
-  static func save(_ value: String) throws {
+  static func save(_ value: String,admin:Bool=false) throws {
+    let query=lookup(admin)
     let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else {
       throw Failure("Проверь формат ключа OpenAI")
@@ -34,7 +48,8 @@ enum TranslationKey {
     }
     if result != errSecSuccess { throw Failure("Не удалось сохранить ключ (\(result))") }
   }
-  static func remove() throws {
+  static func remove(_ admin:Bool=false) throws {
+    let query=lookup(admin)
     let result = SecItemDelete(query as CFDictionary)
     guard result == errSecSuccess || result == errSecItemNotFound else {
       throw Failure("Не удалось удалить ключ (\(result))")
@@ -113,6 +128,7 @@ final class Translation {
   private var deadline = ProcessInfo.processInfo.systemUptime + 15
   private var nextPing = ProcessInfo.processInfo.systemUptime + 5
   private var pingDeadline: Double?
+  private var reported = 0
   private var sent = 0
   private var onset: Double?
   private var latency: Double?
@@ -170,7 +186,11 @@ final class Translation {
     deadline = ProcessInfo.processInfo.systemUptime + 20
     try enqueue(["type":"session.close"])
   }
+  private func report() {
+    if sent>reported { Spending.record("Live",Double(sent-reported)/48000*0.034/60);reported=sent }
+  }
   func stop() {
+    report()
     stopped = true
     queue.removeAll()
     socket.cancel(with: .goingAway, reason: nil)
@@ -194,6 +214,7 @@ final class Translation {
         guard let self, !self.stopped else { return }
         guard error == nil else { self.disconnect(); return }
         self.sent += bytes
+        if self.sent-self.reported>=48000 { self.report() }
         self.sending = false
         self.pump()
       }
@@ -578,9 +599,11 @@ final class TextTranslation {
           return
         }
         self.calls += 1
+        let before=self.cost
         self.input += reply.usage.prompt_tokens
         self.cached += reply.usage.prompt_tokens_details?.cached_tokens ?? 0
         self.output += reply.usage.completion_tokens
+        Spending.record("Перевод",self.cost-before)
         guard let choice = reply.choices.first, choice.finish_reason == "stop",
               let ru = choice.message.content?.trimmingCharacters(in:.whitespacesAndNewlines), !ru.isEmpty else {
           completion(.failure(Failure("OpenAI · перевод не завершён")))
@@ -597,5 +620,28 @@ final class TextTranslation {
     task?.cancel()
     network.invalidateAndCancel()
     context = DialogueContext(game:"")
+  }
+}
+enum Spending {
+  static func key(_ date:Date) -> String {
+    let d=Calendar.current.dateComponents([.year,.month,.day],from:date)
+    return String(format:"%04d-%02d-%02d",d.year!,d.month!,d.day!)
+  }
+  static func record(_ kind:String,_ value:Double) {
+    guard value.isFinite,value>0 else { return }
+    let day=key(Date())
+    DispatchQueue.main.async {
+      var ledger=UserDefaults.standard.dictionary(forKey:"usage.daily") as? [String:[String:Double]] ?? [:]
+      ledger[day,default:[:]][kind,default:0]+=value
+      UserDefaults.standard.set(ledger,forKey:"usage.daily")
+    }
+  }
+  static func totals(_ day:String) -> [String:Double] {
+    let ledger=UserDefaults.standard.dictionary(forKey:"usage.daily") as? [String:[String:Double]] ?? [:]
+    var result=[String:Double]()
+    for (date,items) in ledger where date.hasPrefix(day) {
+      for (k,v) in items { result[k,default:0]+=v }
+    }
+    return result
   }
 }

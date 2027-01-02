@@ -1,7 +1,9 @@
 import AVFoundation
 import Accelerate
+import CryptoKit
 
 final class Session {
+  let assistant = AVAudioPlayerNode()
   let engine = AVAudioEngine(), original = AVAudioPlayerNode(), voice = AVAudioPlayerNode()
   let tap = Tap()
   let root: URL
@@ -81,8 +83,55 @@ final class Session {
   private var sinceFull = 0
   var stopped = false, speaking = false
   var lastSeen = [Int: Double]()
-  private var packLine: (index: Int, until: Double)?
-  private var challenger: (index: Int, onset: Double, time: Double)?
+  let dialogueBus = AVAudioMixerNode()
+  private let players = (0..<8).map { _ in AVAudioPlayerNode() }
+  // Compare the decoded signal, independent of container headers or catalog aliases.
+  private var lastLine: Int?
+  private var signatures = [Int:SHA256.Digest]()
+  private func repeated(_ index:Int) -> Bool {
+    if lastLine == index || activeLines[index] != nil { return true }
+    guard let key = signatures[index] else { return false }
+    return lastLine.flatMap { signatures[$0] } == key || activeLines.keys.contains { signatures[$0] == key }
+  }
+  static func signature(_ file:AVAudioFile) throws -> SHA256.Digest {
+    let format = file.processingFormat
+    let position = file.framePosition
+    defer { file.framePosition = position }
+    file.framePosition = 0
+    var hash = SHA256()
+    hash.update(data:Data("\(format.sampleRate)/\(format.channelCount)/\(file.length)".utf8))
+    guard let block = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:8192) else { throw Failure("Ошибка чтения реплики") }
+    while file.framePosition < file.length {
+      try file.read(into:block,frameCount:AVAudioFrameCount(min(8192,file.length-file.framePosition)))
+      guard block.frameLength > 0 else { throw Failure("Неполная реплика") }
+      for channel in UnsafeMutableAudioBufferListPointer(block.mutableAudioBufferList) {
+        hash.update(bufferPointer:UnsafeRawBufferPointer(start:channel.mData,count:Int(channel.mDataByteSize)))
+      }
+    }
+    return hash.finalize()
+  }
+  private var activeLines = [Int:Int]() // clip -> player slot
+  private(set) var decoding = Set<Int>()
+  var playbackHome = Bundle.main.bundleURL.deletingLastPathComponent()
+  private var challengers = [Int:(onset:Double,time:Double)]()
+  private var sourceUntil = 0.0
+  var voiceLevel:Float {
+    get { voice.volume }
+    set { voice.volume = newValue; balanceLines() }
+  }
+  private func balanceLines() {
+    dialogueBus.outputVolume = voice.volume / Float(max(1,activeLines.count))
+  }
+  func connectLines() {
+    let format = AVAudioFormat(standardFormatWithSampleRate:44100,channels:2)!
+    engine.attach(dialogueBus)
+    engine.connect(dialogueBus,to:engine.mainMixerNode,format:format)
+    for player in players {
+      engine.attach(player)
+      engine.connect(player,to:dialogueBus,format:format)
+    }
+    balanceLines()
+  }
   private var predictedStart = [Int: Double]()
   private var lastSignal = 0.0
   var lastInput = ProcessInfo.processInfo.systemUptime
@@ -95,6 +144,56 @@ final class Session {
   var onEnd: (String) -> Void = { _ in }
   var level: Float = 0
   var outputID: UInt32 = 0
+  private var outputUID: String?
+  private var retryAt = 0.0
+  private var deadline = 0.0
+  private var routeGeneration = 0
+  var recovering: Bool { deadline != 0 }
+  var restored: (UInt32) -> Void = { _ in }
+
+  // Keep the source alive during Bluetooth renegotiation. Never fall back to speakers.
+  func suspendOutput() {
+    guard !stopped, !recovering, arc == nil else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    deadline = now + 5
+    retryAt = now + 0.35
+    routeGeneration += 1
+    engine.stop()
+    original.stop()
+    assistant.stop()
+    finishMovie()
+    voice.stop()
+    for slot in activeLines.values { players[slot].stop() }
+    activeLines.removeAll()
+    decoding.removeAll()
+    recent.removeAll()
+    challengers.removeAll()
+    matcher.analysis.async { [weak self] in self?.tracker = MovieTracker() }
+    queuedOriginalFrames = 0
+    queuedFrames = 0
+    audibleBuffers = 0
+    speaking = false
+    balanceLines()
+    onHit("",false)
+  }
+  private func resumeOutput(_ now:Double) {
+    if now >= deadline { onEnd("Выход отключён. Подключи наушники и запусти озвучку."); return }
+    guard now >= retryAt else { return }
+    retryAt = now + 0.3
+    guard let uid = outputUID, let endpoint = HAL.outputs().first(where:{
+      HAL.name($0.id,kAudioDevicePropertyDeviceUID) == uid
+    }) else { return }
+    do {
+      try HAL.selectOutput(endpoint.id,on:engine)
+      try engine.start()
+      original.volume = originalLevel
+      startupFrames = Int(original.outputFormat(forBus:0).sampleRate * 0.35)
+      original.play()
+      outputID = endpoint.id
+      deadline = 0
+      restored(outputID)
+    } catch { engine.stop() }
+  }
   private var arc: ARCOutput?
   private var mixed: AVAudioPCMBuffer?
   private var fractionalFrames = 0.0
@@ -150,9 +249,13 @@ final class Session {
       mixed = buffer
     } else {
       try HAL.selectOutput(output, on: engine)
+      outputUID = HAL.name(output,kAudioDevicePropertyDeviceUID)
     }
+    if translation == nil { connectLines() }
     engine.attach(original)
     engine.attach(voice)
+    engine.attach(assistant)
+    engine.connect(assistant, to:engine.mainMixerNode, format:TranslationPCM.format)
     engine.connect(original, to: engine.mainMixerNode, format: format)
     engine.connect(
       voice, to: engine.mainMixerNode,
@@ -190,16 +293,22 @@ final class Session {
       if !self.stopped { accepted() }
     }
   }
+  func updateBalance() {
+    let ducking = (speaking && voice.volume > 0) || (assistant.isPlaying && assistant.volume > 0)
+    let target: Float = movie != nil && voice.volume > 0 ? 0 : (ducking ? min(duckLevel,originalLevel) : originalLevel)
+    original.volume += (target-original.volume) * (ducking ? 0.5 : 0.14)
+  }
   private func tick(_ source: Endpoint?) {
     let now = ProcessInfo.processInfo.systemUptime
     do { try arc?.check(now); try translation?.check(now) } catch { onEnd(error.localizedDescription); return }
     if recording && now >= captureDeadline { closeCapture() }
+    if recovering { resumeOutput(now); return }
+    if !engine.isRunning && outputUID != nil { suspendOutput(); return }
     guard engine.isRunning else {
       onEnd("Аудиовыход остановлен")
       return
     }
-    let target: Float = movie != nil ? (voice.volume > 0 ? 0 : originalLevel) : (speaking ? min(duckLevel, originalLevel) : originalLevel)
-    original.volume += (target - original.volume) * (speaking ? 0.5 : 0.14)
+    updateBalance()
     if let file = demo {
       if let translation, !translation.ready { startTime = now; return }
       if let arc, !arc.ready { startTime = now; return }
@@ -267,6 +376,8 @@ final class Session {
   }
   private func receive(_ pcm: AVAudioPCMBuffer) {
     lastInput = ProcessInfo.processInfo.systemUptime
+    guard !recovering else { return }
+    if !engine.isRunning && outputUID != nil { suspendOutput(); return }
     if demo == nil && queuedOriginalFrames > Int(pcm.format.sampleRate * 0.15) + startupFrames {
       onEnd("Аудиовыход не успевает за источником")
       return
@@ -281,10 +392,11 @@ final class Session {
     } else {
       // Only unrendered frames are backlog. Bluetooth playback may follow much later.
       let frames = Int(pcm.frameLength)
+      let epoch = routeGeneration
       queuedOriginalFrames += frames
       original.scheduleBuffer(pcm, completionCallbackType: .dataRendered) { [weak self] _ in
         DispatchQueue.main.async {
-          guard let self, !self.stopped else { return }
+          guard let self, !self.stopped, self.routeGeneration == epoch else { return }
           self.queuedOriginalFrames -= frames
           // Discard unused startup allowance as the queue drains. Never increase it.
           self.startupFrames = min(self.startupFrames, self.queuedOriginalFrames)
@@ -313,6 +425,7 @@ final class Session {
     let stamp = lastInput
     let window = recent
     let matcher = self.matcher
+    let epoch = routeGeneration
     let end = sampleEnd
     matcher.analysis.async { [weak self] in
       guard let self, ProcessInfo.processInfo.systemUptime - stamp < 0.16 else { return }
@@ -329,20 +442,20 @@ final class Session {
         }
       }
       if case .hold = action { return }
-      var match: Hit?
+      var matches = [Hit]()
       if case .dialogue = action {
         var candidate: Int?
-        match = matcher.find(window, full: full, prepare: { candidate = $0 })
-        if match == nil {
+        matches = matcher.dialogues(window, full: full, prepare: { candidate = $0 })
+        if matches.isEmpty {
           if let candidate {
             DispatchQueue.main.async { [weak self] in self?.prepareLine(candidate) }
           }
           return
         }
       }
-      let line = match
+      let lines = matches
       DispatchQueue.main.async {
-        guard !self.stopped else { return }
+        guard !self.stopped, self.routeGeneration == epoch else { return }
         switch action {
         case .begin(let name, let position):
           // Localized movie tracks also contain effects and music.
@@ -350,8 +463,8 @@ final class Session {
         case .release:
           self.finishMovie()
         case .dialogue:
-          if let line, ProcessInfo.processInfo.systemUptime - stamp < 0.3 {
-            self.play(line, Double(end)/8000, window.count)
+          if ProcessInfo.processInfo.systemUptime - stamp < 0.3 {
+            for line in lines { self.play(line, Double(end)/8000, window.count, independent: self.matcher.bank != nil && lines.count > 1) }
           }
         case .hold: break
         }
@@ -360,7 +473,7 @@ final class Session {
   }
 
   private func playTranslation(_ buffer: AVAudioPCMBuffer) {
-    guard !stopped else { return }
+    guard !stopped, !recovering, engine.isRunning else { return }
     let frames = Int(buffer.frameLength)
     let limit = translation?.closing == true ? 20 : (translation is LocalVoice ? 13 : 3)
     guard queuedFrames + frames <= 24000 * limit else {
@@ -369,12 +482,13 @@ final class Session {
     }
     let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: frames)
     let audible = vDSP.maximumMagnitude(samples) > 0.012 && voice.volume > 0
+    let epoch = routeGeneration
     queuedFrames += frames
     if audible { audibleBuffers += 1; speaking = true }
     voice.scheduleBuffer(buffer, completionCallbackType: arc == nil ? .dataPlayedBack : .dataRendered) {
       [weak self] _ in
       DispatchQueue.main.async {
-        guard let self, !self.stopped else { return }
+        guard let self, !self.stopped, self.routeGeneration == epoch else { return }
         self.queuedFrames -= frames
         if audible { self.audibleBuffers -= 1 }
         self.speaking = self.audibleBuffers > 0
@@ -395,6 +509,7 @@ final class Session {
       generation += 1
       let token = generation
       voice.stop()
+      lastLine = nil
       movie = name
       speaking = true
       voice.scheduleSegment(file, startingFrame: frame, frameCount: AVAudioFrameCount(file.length - frame),
@@ -416,8 +531,8 @@ final class Session {
     generation += 1
     voice.stop()
     movie = nil
-    speaking = false
-    original.volume = originalLevel
+    speaking = !activeLines.isEmpty
+    original.volume = speaking ? min(duckLevel,originalLevel) : originalLevel
     onHit(name, false)
   }
   // A tentative match may prepare one local WAV. Only a confirmed hit can play it.
@@ -434,51 +549,67 @@ final class Session {
       DispatchQueue.main.async { [weak self] in
         guard let self, !self.stopped else { return }
         self.preparing = false
-        if let result { self.prepared = (index, result.0, result.1) }
+        if let result {
+          self.signatures[index] = result.2
+          self.prepared = (index, result.0, result.1)
+        }
       }
     }
   }
   private static func prepareFile(_ url: URL, _ target: AVAudioFormat) throws
-    -> (AVAudioFile, AVAudioPCMBuffer?) {
+    -> (AVAudioFile, AVAudioPCMBuffer?, SHA256.Digest) {
     let file = try AVAudioFile(forReading: url)
-    if file.processingFormat == target { return (file, nil) }
+    let key = try signature(file)
+    if file.processingFormat == target { return (file, nil, key) }
     guard Double(file.length) <= file.processingFormat.sampleRate * 32 else {
       throw Failure("Длинная запись будет обработана после подтверждения")
     }
-    return (file, try convertedVoice(file, target))
+    return (file, try convertedVoice(file, target), key)
   }
-  private var decodeTicket = 0
-  private func play(_ hit: Hit, _ time: Double, _ sampleCount: Int) {
+  func play(_ hit: Hit, _ time: Double, _ sampleCount: Int, independent:Bool = false) {
     guard clips.indices.contains(hit.index) else { return }
     // Repeated matches of one long line predict the same start even after silent gaps.
     let onset = time - Double(sampleCount) / 8000 - Double(hit.offset) * 0.02
-    // A shared radio effect can briefly match another line near the end of a
-    // known source. Require a second aligned window before interrupting it.
-    if let active = packLine, time < active.until, hit.index != active.index {
-      let prior = challenger
-      challenger = (hit.index, onset, time)
-      guard let prior, prior.index == hit.index, time - prior.time <= 0.16,
-            abs(prior.onset - onset) < 0.08 else { return }
+    guard !stopped, movie == nil, !repeated(hit.index), !decoding.contains(hit.index),
+          activeLines.count + decoding.count < players.count else { return }
+    // Confirm a different overlapping speaker on two aligned windows.
+    if !independent && dialoguePack != nil && time < sourceUntil {
+      let prior = challengers.updateValue((onset,time),forKey:hit.index)
+      guard let prior, time > prior.time, time-prior.time <= (matcher.bank == nil ? 0.17 : 0.37),
+            abs(prior.onset-onset) < 0.08 else { return }
     }
-    challenger = nil
+    challengers[hit.index] = nil
     let previous = lastSeen.updateValue(time, forKey: hit.index)
     if let prior = predictedStart[hit.index], abs(onset - prior) < 0.65 { return }
     guard time - (previous ?? -10) > 2.5 else { return }
     guard time >= blockedUntil[hit.index, default: 0] else { return }
     predictedStart[hit.index] = onset
     let clip = clips[hit.index]
-    if let bank = dialoguePack?.compressed {
+    let bank = dialoguePack?.compressed
+    let url = dialoguePack?.tracks[clip.id] ?? clip.url(root,false)
+    if bank != nil || (signatures[hit.index] == nil && prepared?.index != hit.index && dialoguePack != nil) {
       let end = hit.index+1<clips.count ? clips[hit.index+1].ru : nil
-      let home = Bundle.main.bundleURL.deletingLastPathComponent()
-      decodeTicket += 1
-      let ticket = decodeTicket, stamp = ProcessInfo.processInfo.systemUptime
+      let home = playbackHome
+      let epoch = routeGeneration
+      decoding.insert(hit.index)
+      let stamp = ProcessInfo.processInfo.systemUptime
+      let known = signatures[hit.index]
       DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-        let result = Result { try GamePack.unpack(bank,offset:clip.ru,end:end,home:home) }
+        let result = Result {
+          let file: AVAudioFile
+          if let bank { file = try GamePack.unpack(bank,offset:clip.ru,end:end,home:home) }
+          else { file = try AVAudioFile(forReading:url) }
+          return (file,try known ?? Self.signature(file))
+        }
         DispatchQueue.main.async { [weak self] in
-          guard let self, !self.stopped, self.decodeTicket==ticket else { return }
+          guard let self, !self.stopped, self.routeGeneration == epoch else { return }
+          self.decoding.remove(hit.index)
+          guard self.movie == nil else { return }
           do {
-            let file = try result.get()
+            let (file,key) = try result.get()
+            self.signatures[hit.index] = key
             guard ProcessInfo.processInfo.systemUptime-stamp < 0.75 else { return }
+            if bank == nil { self.lastDialogueURL = url }
             self.schedule(file,hit,clip,onset,time)
           } catch { self.onEnd(error.localizedDescription) }
         }
@@ -486,7 +617,6 @@ final class Session {
       return
     }
     do {
-      let url = dialoguePack?.tracks[clip.id] ?? clip.url(root, false)
       let cached = prepared?.index == hit.index ? prepared : nil
       prepared = nil
       let file = try cached?.file ?? AVAudioFile(forReading: url)
@@ -496,31 +626,38 @@ final class Session {
   }
   private func schedule(_ file:AVAudioFile,_ hit:Hit,_ clip:Clip,_ onset:Double,_ time:Double,readyBuffer:AVAudioPCMBuffer? = nil) {
     do {
+      if signatures[hit.index] == nil { signatures[hit.index] = try Self.signature(file) }
+      guard !repeated(hit.index) else { return }
       let duration = matcher.durations.indices.contains(hit.index) ? matcher.durations[hit.index] : 0
-      if dialoguePack != nil { packLine = (hit.index, onset + duration + 0.08) }
+      guard let slot = players.indices.first(where:{ !activeLines.values.contains($0) }) else { return }
+      let player = players[slot]
+      sourceUntil = max(sourceUntil, onset + duration + 0.08)
       blockedUntil[hit.index] = max(onset + duration, time + Double(file.length)/file.processingFormat.sampleRate)
       // Stream output-ready dialogue without decoding a minute of PCM on the main queue.
       let buffer = file.processingFormat == voice.outputFormat(forBus: 0)
         ? nil : try readyBuffer ?? Self.convertedVoice(file, voice.outputFormat(forBus: 0))
-      generation += 1
-      let token = generation
-      voice.stop()
+      lastLine = hit.index
+      activeLines[hit.index] = slot
+      balanceLines()
       speaking = true
       plays += 1
       onHit(clip.id, true)
+      let epoch = routeGeneration
       let finished: AVAudioPlayerNodeCompletionHandler = { [weak self] _ in
         DispatchQueue.main.async {
-          guard let self, !self.stopped, self.generation == token else { return }
-          self.speaking = false
+          guard let self, !self.stopped, self.routeGeneration == epoch, self.activeLines.removeValue(forKey:hit.index) == slot else { return }
+          self.players[slot].stop()
+          self.balanceLines()
+          self.speaking = self.movie != nil || !self.activeLines.isEmpty
           self.onHit(clip.id, false)
         }
       }
       if let buffer {
-        voice.scheduleBuffer(buffer, completionCallbackType: arc == nil ? .dataPlayedBack : .dataRendered, completionHandler: finished)
+        player.scheduleBuffer(buffer, completionCallbackType: engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack, completionHandler: finished)
       } else {
-        voice.scheduleFile(file, at: nil, completionCallbackType: arc == nil ? .dataPlayedBack : .dataRendered, completionHandler: finished)
+        player.scheduleFile(file, at: nil, completionCallbackType: engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack, completionHandler: finished)
       }
-      voice.play()
+      player.play()
     } catch { onEnd(error.localizedDescription) }
   }
   private static func convertedVoice(_ file: AVAudioFile, _ target: AVAudioFormat) throws -> AVAudioPCMBuffer {
@@ -561,6 +698,10 @@ final class Session {
     tap.close()
     original.stop()
     voice.stop()
+    for slot in activeLines.values { players[slot].stop() }
+    activeLines.removeAll()
+    decoding.removeAll()
+    speaking = false
     engine.stop()
     recent.removeAll()
     demo = nil

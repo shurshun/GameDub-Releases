@@ -39,8 +39,9 @@ class Wake:
             raise ValueError('wake templates missing')
 
     def score(self, x):
-        sample = features(x[:16000])
-        best = (1., 0)
+        return min(self.distances(features(x[:16000])),default=(1.,0))
+
+    def distances(self, sample):
         for ref in self.refs:
             rows, cols = len(ref), min(len(sample), int(len(ref)*1.45))
             if cols < rows * .72:
@@ -57,8 +58,7 @@ class Wake:
                 prev[0] = np.inf
             j = int(rows * .72)
             end = j + np.argmin(prev[j:])
-            best = min(best, (float(prev[end]/rows), int(end)))
-        return best
+            yield float(prev[end]/rows), int(end)
 
 
 def emit(state, **kw):
@@ -78,11 +78,14 @@ class Listener:
                 raise ValueError("invalid voice profile")
             self.wake.refs.extend(refs)
             self.count = len(refs)
+        self.noise = 0.0009
         self.calibrating = False
         self.reset()
 
     def reset(self):
         self.samples = []
+        self.lead = []
+        self.onset = 0
         self.quiet = 0
         self.waiting = 0
         self.active = False
@@ -99,28 +102,67 @@ class Listener:
         self.wake.refs.append(f)
         self.count += 1
 
+    def detect(self):
+        # Search multiple possible starts. A cough or another word may precede
+        # the wake word without the long silence needed to end a question.
+        audio = np.concatenate(self.samples)
+        audio *= np.clip(.35 / max(.001,float(np.max(abs(audio)))),1,32)
+        sample = features(audio)
+        if len(sample) < 15:
+            return
+        starts = [0]
+        if len(sample) >= 48:
+            starts.extend(range(max(8,len(sample)-54),len(sample)-26,10))
+        best = 1.
+        for start in starts:
+            window = sample[start:]
+            distances = sorted(self.wake.distances(window))
+            if not distances:
+                continue
+            score, end = distances[0]
+            best = min(score,best)
+            if score > .23:
+                continue
+            anti = min(self.anti.distances(window),default=(0.,0))[0]
+            # A relaxed threshold requires agreement from several personal
+            # templates, with an extra margin against similar-sounding words.
+            personal = self.count >= 5 and len(distances) >= 4 and distances[3][0] < .235
+            if (score < .19 and score+.032 < anti) or (personal and score+.042 < anti):
+                self.active = True
+                self.onset = start//2
+                emit("listening")
+                break
+        emit("match",text=str(round(best,3)))
+
     def feed(self, x):
 
         # Audio is delivered in 20 ms blocks. Discard all audio before speech.
-        loud = np.mean(x*x) > .000065
+        rms = float(np.sqrt(np.mean(x*x)))
+        loud = rms > max(.0012, min(.009, self.noise * 2.6))
         if not loud and not self.samples:
+            self.noise = .94*self.noise + .06*rms
+            self.lead = (self.lead + [x.copy()])[-3:]
             if self.waiting:
                 self.waiting -= 1
                 if not self.waiting:
                     emit("idle")
             return
-        self.samples.append(x)
+        if not self.samples:
+            self.samples.extend(self.lead)
+        self.samples.append(x.copy())
         self.quiet = 0 if loud else self.quiet+1
         n = len(self.samples)
-        if not self.waiting and not self.calibrating and not self.active and (n in (25,36,48) or self.quiet == 10):
-            audio = np.concatenate(self.samples)
-            score, _ = self.wake.score(audio)
-            if score < .205 and score + .025 < self.anti.score(audio)[0]:
-                self.active = True
-                emit("listening")
+        if not self.waiting and not self.calibrating and not self.active and (n in (22,31,40,49,58) or self.quiet == 10):
+            self.detect()
+        if not (self.active or self.waiting or self.calibrating) and n >= 60:
+            # Continuous background noise should not mask the next ten seconds.
+            self.noise = max(.0004,float(np.percentile([np.sqrt(np.mean(v*v)) for v in self.samples],20)))
+            self.samples = self.samples[-30:]
+            self.quiet = 0
+            return
         if self.quiet < (18 if self.calibrating else 28) and n < 500:
             return
-        audio = np.concatenate(self.samples)
+        audio = np.concatenate(self.samples[self.onset:])
         accepted, follow = self.active, bool(self.waiting)
         self.reset()
         if self.calibrating:
@@ -156,16 +198,12 @@ def frame(msg):
 
 
 def main():
-    from mlx_vlm import load, stream_generate, apply_chat_template
-    from faster_whisper import WhisperModel
-    import mlx.core as mx
-    import re
-    mx.set_cache_limit(350*1024**2)
-    model,processor = load(str(ROOT/'qwen'),trust_remote_code=False)
-    asr = WhisperModel(str(ROOT/'whisper'),device='cpu',compute_type='int8',cpu_threads=4,local_files_only=True)
+    import wave
     listener = Listener(Path.home()/"Library/Application Support/GameDub/VoiceProfiles/chewie.npz")
     emit("ready",text=str(listener.count))
     pending = np.zeros(0,dtype=np.float32)
+    measured = 0
+    peak = 0.
     blocked = False
     for line in sys.stdin.buffer:
         try:
@@ -189,6 +227,12 @@ def main():
                 x = np.frombuffer(raw,dtype="<f4") if msg.get("float") else pcm(raw)
                 if msg["rate"] != 16000:
                     x = np.interp(np.arange(0,len(x),msg["rate"]/16000),np.arange(len(x)),x).astype(np.float32)
+                measured += len(x)
+                peak = max(peak,float(np.max(abs(x),initial=0)))
+                if measured >= 3200:
+                    emit("meter",text=str(round(peak,5)))
+                    measured = 0
+                    peak = 0.
                 pending = np.concatenate((pending,x))
                 while len(pending) >= 320:
                     was_training = listener.calibrating
@@ -200,42 +244,26 @@ def main():
                     if audio is None:
                         continue
                     blocked = True
-                    emit("recognizing")
-                    seg,_ = asr.transcribe(audio,language="ru",temperature=0,beam_size=2)
-                    query = re.sub(r"^\s*чуви\b[\W_]*","",''.join(s.text for s in seg),flags=re.I).strip()
-                    emit("query",text=query[:400])
+                    wav = io.BytesIO()
+                    with wave.open(wav, "wb") as out:
+                        out.setparams((1,2,16000,0,"NONE",""))
+                        out.writeframes((np.clip(audio,-1,1)*32767).astype("<i2").tobytes())
+                    emit("voice",wav=base64.b64encode(wav.getvalue()).decode())
                     break
-            elif kind == "ask":
+            elif kind == "frame":
                 blocked = True
                 img = frame(msg)
-                img.thumbnail((640,640))
-                def unsure(reason):
-                    buf = io.BytesIO()
-                    img.save(buf,format="JPEG",quality=85)
-                    emit("unsure",text=reason,jpeg=base64.b64encode(buf.getvalue()).decode())
-                if msg.get("direct"):
-                    unsure("Ответ ChatGPT недоступен.")
-                    continue
-                question = msg['text'][:400]
-                scan = apply_chat_template(processor,model.config,
-                    "Describe visible objects and their positions in one English sentence. Omit writing, names and guesses.",num_images=1)
-                scene = "".join(t.text for t in stream_generate(model,processor,scan,image=[img],max_tokens=52,temperature=0)).strip()
-                # A scene description alone cannot establish quest progression.
-                objective = re.search(r'\b(куда|пройти|открыть|идти|нажать|маршрут|искать|найти|загадк\w*|что делать|что дальше)\b',question,re.I)
-                evidence = re.search(r'\b(map|objective|quest|marker|instruction|prompt|journal|waypoint|hint)s?\b',scene,re.I)
-                if objective and not evidence:
-                    unsure("На кадре не вижу явной цели. Покажи карту, журнал или подсказку крупнее.")
-                    continue
-                scene = re.sub(r'"[^"]*"', '', scene)
-                instruction = ("Ответь кратко по-русски по описанию кадра. Не выдумывай действий, названий и маршрутов. "
-                  "Если ответа в описании нет, ответь только НЕТ. Игра: "+msg["game"][:120]+
-                  ". Описание: "+scene+". Вопрос: "+question)
-                prompt = apply_chat_template(processor,model.config,instruction,num_images=0)
-                answer = "".join(t.text for t in stream_generate(model,processor,prompt,max_tokens=96,temperature=0)).strip()
-                if len(answer)<18 or answer.upper().startswith("НЕТ") or re.search("не (знаю|могу|видно)",answer,re.I):
-                    unsure("По этому кадру не могу определить цель. Покажи карту или журнал.")
-                else:
-                    emit("answer",text=answer)
+                img.thumbnail((960,960))
+                buf = io.BytesIO()
+                img.save(buf,format="JPEG",quality=85)
+                previous = ""
+                if "previous" in msg:
+                    before = frame(msg["previous"])
+                    before.thumbnail((960,960))
+                    old = io.BytesIO()
+                    before.save(old,format="JPEG",quality=85)
+                    previous = base64.b64encode(old.getvalue()).decode()
+                emit("frame",jpeg=base64.b64encode(buf.getvalue()).decode(),previous=previous)
         except Exception as e:
             emit("failed",text=type(e).__name__)
 

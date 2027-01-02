@@ -145,6 +145,8 @@ final class ARCOutput {
   private let direct: Bool
   private var udp: TVDatagrams?
   private var service:TVLink?
+  var connectedTV:String { service?.address ?? "" }
+  var confirmedAudio:Bool { (service?.highest ?? 0)>0 }
   private var header = Data()
   private var missing = 0
   private var gapCount: Int?

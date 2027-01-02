@@ -3,8 +3,26 @@ import ImageIO
 import UniformTypeIdentifiers
 
 struct GamePack: Identifiable {
+  struct Narrator: Codable,Equatable,Identifiable {
+    let id,name,style:String
+    let reference:Bool
+    let dry:Double?
+    var path:String { "narrators/"+id+".wav" }
+    func validate(_ base:URL) throws {
+      guard id.wholeMatch(of:#/[a-z0-9_-]{1,40}/#) != nil, !name.isEmpty,name.count<=32,
+        !style.isEmpty,style.count<=400,(0...0.45).contains(dry ?? 0) else { throw Failure("Неверное описание диктора") }
+      if reference {
+        let file=try GamePack.open(GamePack.checked(base,path,max:4000000),maxSeconds:16)
+        guard file.length>0 else { throw Failure("Пустой образец диктора") }
+      }
+    }
+  }
   struct Manifest: Codable, Equatable {
     let author, sourceName, sourceVersion, sourceURL: String?
+    let narrators:[Narrator]?
+    let voiceModel:String?
+    var requiresVoiceModel:Bool { !(narrators ?? []).isEmpty && (voiceModel ?? "voxcpm2-8bit")=="voxcpm2-8bit" }
+    let guideDomains: [String]?
     var project: URL? {
       guard let raw = sourceURL, raw.utf8.count <= 2048,
             let url = URL(string:raw,encodingInvalidCharacters:false),
@@ -59,6 +77,10 @@ struct GamePack: Identifiable {
     license = FileManager.default.fileExists(atPath:base.appendingPathComponent("LICENSE.md").path)
       ? try Self.checked(base,"LICENSE.md",max:256*1024) : nil
     info = try JSONDecoder().decode(Manifest.self,from:Data(contentsOf:Self.checked(base,"manifest.json",max:65536)))
+    let roles=info.narrators ?? []
+    guard roles.count<=16,Set(roles.map(\.id)).count==roles.count else { throw Failure("Проверь список дикторов") }
+    for voice in roles { try voice.validate(base) }
+
     guard info.sourceURL == nil || info.project != nil, [1,2].contains(info.format), (1...(info.format == 2 ? 262144 : 32768)).contains(info.count),
           (0...(info.format == 2 ? 262144-info.count : 0)).contains(info.originalOnlyCount ?? 0),
           [info.game,info.edition,info.version,info.sourceLanguage,info.targetLanguage,info.author,info.sourceName,info.sourceVersion].compactMap({ $0 }).allSatisfy({

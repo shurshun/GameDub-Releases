@@ -14,7 +14,7 @@ final class TVLink {
     q[kSecReturnData as String]=true
     var result: CFTypeRef?
     let status=SecItemCopyMatching(q as CFDictionary,&result)
-    if status==errSecItemNotFound { throw Failure("Сначала нажми «Связать LG»") }
+    if status==errSecItemNotFound { throw Failure("Запроси код на экране телевизора") }
     guard status==errSecSuccess, let data=result as? Data, data.count==28 else {
       throw Failure("LG · нет доступа к Связке ключей")
     }
@@ -65,7 +65,7 @@ final class TVLink {
         }
         try await Task.sleep(nanoseconds: 40_000_000)
       }
-      throw Failure("Код истёк. Нажми «Связать LG».")
+      throw Failure("Код истёк. Запроси новый код.")
     }
 
     func request() async throws {
@@ -150,7 +150,7 @@ final class TVLink {
   private(set) var session:Data?
   private(set) var address=""
   private(set) var ack=0.0, losses=0, underruns=0
-  private var highest=0
+  private(set) var highest=0
   static let port:UInt16=47932
   init() throws {
     guard UserDefaults.standard.bool(forKey:"lgRootConfirmed"), Self.validTarget else { throw Failure("LG · проверь root и IPv4") }
@@ -226,7 +226,7 @@ final class TVLink {
       }
     }
     if session==nil {
-      if now-started>4 {throw Failure("LG · проверь сеть и код. После перезагрузки нажми «Связать LG»")}
+      if now-started>4 {throw Failure("LG · проверь сеть и код. После перезагрузки запроси новый код")}
       if now-retried>0.6 {try discover(hello);retried=now}
     }
   }

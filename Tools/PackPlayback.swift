@@ -68,7 +68,7 @@ import Darwin
         let input = try AVAudioFile(forReading:file)
         try s.start(source:nil,test:id,output:out.id,remoteFormat:paced ? input.processingFormat : nil,testURL:file)
         s.original.installTap(onBus:0,bufferSize:512,format:nil) { b,t in marks.mark(b,t,original:true) }
-        s.voice.installTap(onBus:0,bufferSize:512,format:nil) { b,t in marks.mark(b,t,original:false) }
+        s.dialogueBus.installTap(onBus:0,bufferSize:512,format:nil) { b,t in marks.mark(b,t,original:false) }
         // A live source cannot deliver samples in advance like the local file player.
         var sent = 0, accepted = 0
         let epoch = AVAudioTime.seconds(forHostTime:mach_absolute_time())
@@ -91,7 +91,7 @@ import Darwin
           }
         }
         s.original.removeTap(onBus:0)
-        s.voice.removeTap(onBus:0)
+        s.dialogueBus.removeTap(onBus:0)
         s.stop()
         marks.lock.lock()
         let delay = (marks.voiceTime ?? 0)-(paced ? epoch : (marks.originalTime ?? 0))-onset

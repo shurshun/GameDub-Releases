@@ -19,7 +19,7 @@ import Accelerate
       s.onEnd = { result = $0 }
       s.onHit = { id, start in if start { hits.append(id) } }
       try s.start(source: nil, test: i, output: out)
-      s.voice.installTap(onBus: 0, bufferSize: 512, format: nil) { buf, _ in
+      s.dialogueBus.installTap(onBus: 0, bufferSize: 512, format: nil) { buf, _ in
         if let channel = buf.floatChannelData?[0] {
           let p = vDSP.maximumMagnitude(
             UnsafeBufferPointer(start: channel, count: Int(buf.frameLength)))
@@ -38,7 +38,7 @@ import Accelerate
         if i == 109 && peak > 0.03 && low < 0.24 { break }
       }
       let last = s.original.volume
-      s.voice.removeTap(onBus: 0)
+      s.dialogueBus.removeTap(onBus: 0)
       s.stop()
       print(i, hits, result, peak, low, last, first, s.engine.isRunning, s.voice.isPlaying)
       guard i == 109 || (result == "Тест завершён" && last > 0.68),

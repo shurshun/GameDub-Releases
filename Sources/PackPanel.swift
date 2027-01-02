@@ -79,7 +79,18 @@ extension Model {
       loading = false
       switch result {
       case .success(let pack):
-        if installing { select(pack) }
+        if installing {
+          select(pack)
+          let voices=VoiceManager.shared
+          if pack.info.requiresVoiceModel && !voices.available && !voices.busy,let store=voices.store {
+            let dialog=NSAlert()
+            dialog.messageText="Дикторы для "+pack.info.game
+            dialog.informativeText=(pack.info.narrators ?? []).map(\.name).joined(separator:", ")+"\nVoxCPM2 · "+VoiceManager.bytes(store.catalog.bytes)+". Готовые реплики уже работают. Управление загрузкой — Настройки → Модели."
+            dialog.addButton(withTitle:voices.old==nil ? "Скачать и установить":"Использовать найденную модель")
+            dialog.addButton(withTitle:"Позже")
+            if dialog.runModal() == .alertFirstButtonReturn { voices.run(source:voices.old) }
+          }
+        }
         else {
           status = "Пакет готов · " + pack.info.game
           NSWorkspace.shared.activateFileViewerSelecting([pack.folder])
