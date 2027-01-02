@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Пакет озвучки GameDub</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>local.gamedub.pack</string>
+			</array>
+			<key>LSTypeIsPackage</key>
+			<true/>
+		</dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>GameDub</string>
+	<key>CFBundleIconFile</key>
+	<string>GameDub.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.gamevoice.bioshock</string>
+	<key>CFBundleName</key>
+	<string>GameDub</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.1</string>
+	<key>CFBundleVersion</key>
+	<string>42</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.2</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Распознавание реплик BioShock по звуку выбранного процесса на этом Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Приём игрового звука Xbox и поиск телевизора LG для озвучки.</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/shurshun/GameDub/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>bXvRkCZoB6+t7pEZF6jg/RGnp+YeDJxvE+BmD6B8Btk=</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.package</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Пакет озвучки GameDub</string>
+			<key>UTTypeIdentifier</key>
+			<string>local.gamedub.pack</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>gamedubpack</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

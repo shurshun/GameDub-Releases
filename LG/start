@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd /
+/usr/bin/flock -n /var/run/gamedub.lock /bin/sh -c '
+  while :; do
+    id=$(keyctl search @u user gamedub-v1 2>/dev/null) || {
+      id=$(head -c 32 /dev/urandom | keyctl padd user gamedub-v1 @u) || exit 1
+      keyctl setperm "$id" 0x003f0000 || exit 1
+    }
+    keyctl pipe "$id" | /usr/bin/node /var/lib/webosbrew/gamedub/broker.js
+    sleep 3
+  done
+' </dev/null >/dev/null 2>&1 &
