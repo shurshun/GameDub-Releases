@@ -8,6 +8,14 @@ import WebRTC
   private var stopped = false
   private var connected = false
   private var receivedAudio = false
+  private var video: RTCVideoTrack?
+  var screen: XboxScreen? {
+    willSet { if let screen { video?.remove(screen) } }
+    didSet {
+      video?.isEnabled = screen != nil
+      if let screen { video?.add(screen) }
+    }
+  }
   private var audioTrack: RTCAudioTrack?
   private let mixer: Session
   private let status: (String) -> Void
@@ -30,6 +38,8 @@ import WebRTC
     guard !stopped else { return }
     stopped = true
     task?.cancel()
+    screen = nil
+    video = nil
     rtc?.close()
     rtc = nil
     audioTrack = nil
@@ -114,7 +124,16 @@ import WebRTC
     status("Xbox Remote Play · слушаю игру")
   }
   private func wire(_ peer: WebRTCClient) {
-    peer.onVideoTrack = { $0.isEnabled = false }
+    peer.onVideoTrack = { [weak self] track in
+      Task { @MainActor in
+        guard let self, !self.stopped, self.video !== track else { return }
+        if let screen = self.screen { self.video?.remove(screen) }
+        self.video = track
+        track.isEnabled = self.screen != nil
+        if let screen = self.screen { track.add(screen) }
+      }
+    }
+
     peer.onAudioTrack = { [weak self] track in
       Task { @MainActor [weak self] in
         guard let self, !stopped else { return }

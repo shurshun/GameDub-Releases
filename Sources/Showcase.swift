@@ -81,20 +81,25 @@ extension View {
   }
 }
 struct LevelHistory: View {
-  let meter: Float
-  @State private var history = Array(repeating:Float(0),count:68)
+  let meter, dub: Float
+  @Environment(\.accessibilityReduceMotion) var reduced
+  @State private var history = Array(repeating:SIMD2<Float>.zero,count:72)
   var body: some View {
     Canvas { context,size in
       let step = size.width / CGFloat(history.count)
       for (i,value) in history.enumerated() {
-        let h = max(2,size.height * CGFloat(min(1,max(0,value))))
-        let bar = CGRect(x:CGFloat(i)*step,y:(size.height-h)/2,width:step*0.56,height:h)
-        context.fill(Path(roundedRect:bar,cornerRadius:2),with:.color(amber))
+        for channel in 0...1 {
+          let h = max(1.5,size.height * 0.42 * CGFloat(min(1,max(0,value[channel]))))
+          let bar = CGRect(x:CGFloat(i)*step,y:size.height*(channel == 0 ? 0.25 : 0.75)-h/2,width:step*0.62,height:h)
+          context.fill(Path(roundedRect:bar,cornerRadius:1.5),with:.color(channel == 0 ? .cyan : amber))
+        }
       }
-    }.frame(height:34).onReceive(Timer.publish(every:0.08,on:.main,in:.common).autoconnect()) { _ in
+    }.frame(height:42).onReceive(Timer.publish(every:reduced ? 0.2 : 1/30,on:.main,in:.common).autoconnect()) { _ in
+      let target = SIMD2(meter,dub)
+      let previous = history.last ?? .zero
       history.removeFirst()
-      history.append(meter)
-    }.accessibilityLabel("Входной сигнал")
+      history.append(previous + (target-previous) * (reduced ? 1 : 0.38))
+    }.accessibilityLabel("Сигнал игры и озвучки").help("Голубой — игра, оранжевый — озвучка")
   }
 }
 struct Mixer: View {
