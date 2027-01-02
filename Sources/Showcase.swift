@@ -35,6 +35,7 @@ struct Cover: View {
 }
 
 struct Credits: View {
+  @State private var guides = false
   let pack: GamePack
   @Environment(\.dismiss) var dismiss
   var body: some View {
@@ -43,7 +44,7 @@ struct Credits: View {
         Text("Об озвучке").font(.title.bold())
         Spacer()
         Button { dismiss() } label: { Image(systemName:"xmark.circle.fill") }
-          .keyboardShortcut(.cancelAction).buttonStyle(.plain).accessibilityLabel("Закрыть")
+          .keyboardShortcut(.cancelAction).buttonStyle(.plain).accessibilityLabel("Закрыть").help("Закрыть карточку · Esc")
       }
       HStack(spacing:20) {
         Cover(pack:pack,width:88)
@@ -57,6 +58,7 @@ struct Credits: View {
       LabeledContent("Автор проекта",value:pack.info.author ?? "Не указан")
       LabeledContent("Исходная озвучка",value:[pack.info.sourceName,pack.info.sourceVersion].compactMap{$0}.joined(separator:" · ").nonEmpty ?? "Не указана")
       LabeledContent("Версия пакета GameDub",value:pack.info.version)
+      Button { guides = true } label: { Label("Справочники игры",systemImage:"books.vertical") }.popover(isPresented:$guides) { GuideEditor(pack:pack) }.help("Настроить сайты для поиска подсказок Чуви")
       if let license = pack.license {
         DisclosureGroup("Лицензия") {
           ScrollView { Text(verbatim:(try? String(contentsOf:license,encoding:.utf8)) ?? "Не удалось прочитать текст").textSelection(.enabled) }.frame(height:90)
@@ -104,23 +106,32 @@ struct LevelHistory: View {
 }
 struct Mixer: View {
   @ObservedObject var model: Model
-  func channel(_ name:String, _ level:Binding<Float>) -> some View {
-    VStack(spacing:9) {
-      Text(name).font(.headline)
-      Slider(value:level,in:0...1).frame(width:116).rotationEffect(.degrees(-90))
-        .frame(width:44,height:125).accessibilityLabel(name)
-      Text("\(Int((level.wrappedValue*100).rounded()))%").monospacedDigit()
-    }.frame(maxWidth:.infinity)
+  func channel(_ name:String, _ level:Binding<Float>, limit:Float = 1) -> some View {
+    HStack(spacing:14) {
+      Text(name).font(.system(size:15,weight:.medium)).frame(width:148,alignment:.leading)
+      Slider(value:level,in:0...limit).controlSize(.large).accessibilityLabel(name).help(mixHelp(name))
+      Text("\(Int((level.wrappedValue*100).rounded()))%").monospacedDigit().frame(width:50,alignment:.trailing)
+    }
   }
   var body: some View {
     let hdmi = model.output == ARCOutput.speechID
     VStack {
-      HStack {
-        channel("Оригинал",$model.original).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
+      VStack(spacing:14) {
+        channel("Игра",$model.original).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
         channel("Озвучка",$model.voice)
-        channel("Фон при речи",$model.duck).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
+        channel("Игра при речи",$model.duck).disabled(hdmi).opacity(hdmi ? 0.4 : 1)
+        channel("Game Assist",$model.assistLevel,limit:2)
       }
       if hdmi { Text("Оригинал идёт по HDMI. Громкость регулируется на телевизоре.").font(.caption) }
     }.padding(16).frame(width:510).background(ink)
+  }
+}
+
+func mixHelp(_ name:String)->String {
+  switch name {
+  case "Игра": return "Громкость оригинального звука в GameDub"
+  case "Озвучка": return "Громкость русских игровых реплик"
+  case "Game Assist": return "Голос и сигнал Чуви. Выше 100% включается усиление"
+  default: return "До какого уровня приглушать игру во время речи"
   }
 }

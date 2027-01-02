@@ -1,17 +1,35 @@
 import Foundation
 import WebRTC
 
-// Only retain the newest decoder buffer. Conversion happens on demand.
+// A short, bounded history stays in RAM. Only convert frames for a question.
 final class XboxScreen: NSObject, RTCVideoRenderer, @unchecked Sendable {
   private let lock = NSLock()
+  private var history = [(Date,RTCVideoFrame)]()
   private var last: RTCVideoFrame?
   private var received = Date.distantPast
   func setSize(_ size: CGSize) {}
   func renderFrame(_ frame: RTCVideoFrame?) {
-    lock.withLock { last = frame; received = Date() }
+    lock.withLock {
+      received = Date()
+      last = frame
+      guard let frame else { history.removeAll(); return }
+      history.removeAll { received.timeIntervalSince($0.0) > 3 }
+      if received.timeIntervalSince(history.last?.0 ?? .distantPast) >= 0.5 {
+        history.append((received,frame))
+        if history.count > 6 { history.removeFirst() }
+      }
+    }
   }
-  func image() -> [String:Any]? {
-    guard let frame = lock.withLock({ Date().timeIntervalSince(received) < 2 ? last : nil }) else { return nil }
+  func image(earlier:Bool = false) -> [String:Any]? {
+    let candidate:RTCVideoFrame? = lock.withLock {
+      let now = Date()
+      guard now.timeIntervalSince(received) < 2 else { return nil }
+      if earlier {
+        return history.first { (0.6...3).contains(now.timeIntervalSince($0.0)) }?.1
+      }
+      return last
+    }
+    guard let frame = candidate else { return nil }
     let b = frame.buffer.toI420()
     let w = Int(b.width), h = Int(b.height)
     guard w > 0, h > 0, w <= 3840, h <= 2160, w%2 == 0, h%2 == 0 else { return nil }

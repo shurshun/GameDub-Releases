@@ -31,3 +31,8 @@
 !/README.md
 !/Catalog.md
 !/Assistant.entitlements
+
+!/Tools/AssistantRuntime.sh
+!/Tools/SignRuntime.sh
+!/Local/assistant-requirements.txt
+!/Tools/EmbedRuntime.sh

@@ -1,0 +1,19 @@
+#!/bin/sh
+case "$1" in
+ *"continue connecting"*|*"fingerprint"*)
+  /usr/bin/osascript - "$1" <<'APP'
+on run a
+ display dialog (item 1 of a) with title "GameDub · сверь отпечаток LG" buttons {"Отмена","Доверять"} default button "Отмена" cancel button "Отмена"
+ return "yes"
+end run
+APP
+ ;;
+ *password*|*passphrase*|*Password*)
+ /usr/bin/osascript - "$1" <<'APP'
+on run a
+ return text returned of (display dialog (item 1 of a) default answer "" with hidden answer with title "GameDub · SSH без сохранения пароля" buttons {"Отмена","Войти"} default button "Войти" cancel button "Отмена")
+end run
+APP
+ ;;
+ *) exit 1;;
+esac

@@ -19,22 +19,129 @@ import ImageIO
   @Published var answer = ""
   @Published var question = ""
   @Published var still: Data?
-  @Published var readAloud = false
+  let audio = ChewieAudio()
+  weak var session:Session?
+  @Published var starting = false
+  @Published var power:Float = 0
+  @Published var talking = false
+  @Published var audition = ""
+  var gain:Float = 1 { didSet { narrator.volume = min(1,gain) } }
+  @Published private(set) var meterTicks = 0
+  @Published private(set) var wakes = 0
+  @Published private(set) var bestDistance = 1.0
+  @Published private(set) var inputPeak:Float = 0
+  @Published private(set) var checks = 0
+  @Published var pendingConsent = false
+  var hasQuestionFrame:Bool { held?.1 != nil }
+  private var held: (Data,String?,String?)?
+  private var singleQuestion = false
+  private var monitor:Task<Void,Never>?
+  private var lastMeter = 0.0
+  private func releaseConsent() {
+    if singleQuestion { audio.permitted = false }
+    singleQuestion = false
+    held = nil
+    pendingConsent = false
+  }
+  func consent(_ allow:Bool,once:Bool = false) {
+    guard let held else { return }
+    cloud?.cancel()
+    self.held = nil
+    pendingConsent = false
+    guard allow else { reset("Вопрос не отправлен"); return }
+    singleQuestion = once
+    audio.permitted = true
+    submit(held.0,held.1,held.2)
+  }
+  private var preview:AVAudioEngine?
+  private let previewNode = AVAudioPlayerNode()
+  private var queued = 0
+  private var wav:Data?
+  @Published var search = false {
+    didSet {
+      if search && remote?.screen == nil { remote?.screen = XboxScreen() }
+      if !search { previous?.cancel(); previous = nil }
+    }
+  }
+  var guideDomains = [String]()
+  private var previous:Task<[String:Any]?,Never>?
+  @Published var source:URL?
+  private var sourceKey:String { "guideCache."+game }
+  private func rememberFrame() {
+    guard search, previous == nil,let screen = remote?.screen else { return }
+    previous = Task.detached { screen.image(earlier:true) }
+  }
+
+  @Published var showCard = false
+  private var memoryKey:String { "chewieHistory.v1."+game }
+  func forget() { UserDefaults.standard.removeObject(forKey:memoryKey); UserDefaults.standard.removeObject(forKey:sourceKey); source = nil }
+
   @Published var training = false
   weak var remote: Remote? {
     didSet {
       objectWillChange.send()
       oldValue?.screen = nil
-      if visible { remote?.screen = XboxScreen() }
+      if visible || search { remote?.screen = XboxScreen() }
       if remote != nil { still = nil; answer = ""; question = "" }
     }
   }
-  var game = ""
+  private let speaker = GameSpeaker()
+  func unloadVoice(){ speaker.stop();audition="" }
+  @Published var game = "" {
+    didSet {
+      guard oldValue != game else { return }
+      speaker.stop()
+      audition = ""
+    }
+  }
+  @Published private(set) var pack:GamePack?
+  var roles:[GamePack.Narrator] { pack?.info.narrators ?? [] }
+  private var preference:String { game+"|"+(pack?.info.edition ?? "") }
+  func selectPack(_ next:GamePack?) {
+    speaker.stop()
+    pack=next?.info.game == game ? next : nil
+    let store=UserDefaults.standard
+    let mode=store.string(forKey:"assist.source."+preference) ?? store.string(forKey:"assist.source."+game) ?? "auto"
+    sourceMode=mode
+    let choice=store.string(forKey:"assist.role."+preference) ?? ""
+    character=roles.first(where:{$0.id==choice})?.id ?? roles.first?.id ?? ""
+    audition=""
+  }
+  @Published var sourceMode = "auto" {
+    didSet {
+      UserDefaults.standard.set(sourceMode,forKey:"assist.source."+preference)
+      audition = ""
+      if !localSpeech { speaker.stop() }
+    }
+  }
+  @Published var character = "" {
+    didSet { UserDefaults.standard.set(character,forKey:"assist.role."+preference); audition = "" }
+  }
+  var supportsVoices:Bool { pack?.info.requiresVoiceModel == true && speaker.installed }
+  var localSpeech:Bool { sourceMode == "local" || (sourceMode == "auto" && !roles.isEmpty) }
+  var roleName:String { roles.first(where:{$0.id==character})?.name ?? "Диктор" }
+
+  private func narrate(_ text:String,play:(Data)throws->Void) async throws {
+    if localSpeech {
+      guard supportsVoices else { throw Failure("Нет голосов для этой игры на Mac") }
+      guard let role=roles.first(where:{$0.id==character}),let pack else { throw Failure("Выбери диктора") }
+      try await speaker.say(text,voice:role,folder:pack.folder,play:play)
+    } else {
+      try await audio.synthesize(text,play:play)
+    }
+  }
   private var worker: Process?
   private var input: FileHandle?
-  private var capture: AVAudioEngine?
+  private var capture: ChewieMic?
+  @Published var microphones = ChewieMic.devices()
+  @Published var microphone = UserDefaults.standard.string(forKey:"chewie.microphone") ?? "" {
+    didSet { UserDefaults.standard.set(microphone,forKey:"chewie.microphone") }
+  }
+  var inputDevice: AVCaptureDevice? {
+    microphone.isEmpty ? ChewieMic.preferred(microphones) : microphones.first { $0.uniqueID == microphone }
+  }
   private let writer = DispatchQueue(label:"GameDub.assistant")
-  private let speaker = AVSpeechSynthesizer()
+  private var narrator:AVAudioPlayerNode { session?.assistant ?? previewNode }
   private var speechTask: Task<Void,Never>?
   private var token = UUID()
   private var micID = UUID()
@@ -44,23 +151,23 @@ import ImageIO
   func start() {
     guard !visible else { return }
     visible = true
-    let home = URL.applicationSupportDirectory.appending(path:"GameDub/Assistant").resolvingSymlinksInPath()
+    let home=VoiceRuntime.detector
     guard let script = Bundle.main.url(forResource:"chewie",withExtension:"py"),
-          FileManager.default.isExecutableFile(atPath:home.appending(path:"env/bin/python").path) else {
-      status = "Нет локальных моделей в Application Support/GameDub/Assistant"
+          VoiceRuntime.present else {
+      starting = false; status = "Проверь встроенный детектор в разделе «Модели»"; reveal()
       return
     }
-    remote?.screen = XboxScreen()
+    if remote?.screen == nil { remote?.screen = XboxScreen() }
     let p = Process(), incoming = Pipe(), outgoing = Pipe()
-    p.executableURL = URL(fileURLWithPath:"/opt/homebrew/bin/uv")
-    p.arguments = ["run","--offline","--no-project","--python","env/bin/python","python","-I",script.path]
-    p.environment = ["HOME":NSHomeDirectory(),"PATH":"/opt/homebrew/bin:/usr/bin:/bin","HF_HUB_OFFLINE":"1",
+    p.executableURL = VoiceRuntime.interpreter
+    p.arguments = ["-I","-B","-u",script.path]
+    p.environment = ["HOME":NSHomeDirectory(),"PATH":"/usr/bin:/bin","HF_HUB_OFFLINE":"1",
                      "TOKENIZERS_PARALLELISM":"false","TMPDIR":NSTemporaryDirectory()]
     p.currentDirectoryURL = home
     p.standardInput = incoming
     p.standardOutput = outgoing
     p.standardError = FileHandle.nullDevice
-    status = "Загружаю Qwen на Mac…"
+    status = "Запускаю детектор…"
     let id = token
     do {
       try p.run()
@@ -78,17 +185,22 @@ import ImageIO
         if let self, self.token == id {
           self.stop()
           self.visible = true
-          self.status = "Движок остановился. Проверь локальные модели."
+          self.status = "Движок остановился. Проверь установку детектора."
         }
       }
-    } catch { status = "Не удалось запустить uv для Чуви" }
+    } catch { starting = false; status = "Не удалось запустить uv для Чуви"; reveal() }
   }
 
   func stop() {
+    speaker.stop()
+    releaseConsent()
+    starting = false; talking = false; power = 0; audition = ""
     pending = ""; cloud?.cancel(); plan.cancel()
+    previous?.cancel(); previous = nil; source = nil
     token = UUID()
     speechTask?.cancel()
-    speaker.stopSpeaking(at:.immediate)
+    narrator.stop(); preview?.stop(); preview?.detach(previewNode); preview = nil
+    wav = nil; queued = 0; showCard = false
     stopMic()
     remote?.screen = nil
     if let input { writer.async { try? input.close() } }
@@ -114,13 +226,18 @@ import ImageIO
   }
 
   private func reset(_ note:String? = nil) {
+    releaseConsent()
+    talking = false; power = 0
+    wav = nil
+    previous?.cancel(); previous = nil
     if once { stopMic() }
     busy = false
     listening = false
     paused = false
     training = false
     send(["kind":"reset"])
-    status = note ?? (mic ? "Жду «Чуви»" : "На этом Mac")
+    status = note ?? (mic ? "Жду «Чуви»" : "Готово")
+    if note != nil || !answer.isEmpty { reveal() }
   }
   private func receive(_ event:[String:String]) {
     let text = event["text"] ?? ""
@@ -136,39 +253,29 @@ import ImageIO
       else { status = "Принято \(count) из 30 · повтори «Чуви»" }
     case "erased": count = 0; reset("Профиль удалён")
     case "retry" where training: status = "Скажи только «Чуви» и сделай паузу"
-    case "listening" where mic: listening = true; status = "Слушаю вопрос…"
+    case "match" where mic && !busy:
+      checks += 1
+      bestDistance = min(bestDistance,Double(text) ?? 1)
+    case "meter" where mic && !busy:
+      inputPeak = max(inputPeak,Float(text) ?? 0)
+      lastMeter = ProcessInfo.processInfo.systemUptime
+      meterTicks += 1
+      power = min(1,sqrt(max(0,Float(text) ?? 0)*6))
+    case "listening" where mic && !listening && !busy && !training:
+      wakes += 1
+      rememberFrame()
+      listening = true
+      status = "Слушаю вопрос…"
+      try? stream(AssistSound.cue,id:token,cue:true)
     case "idle" where mic: reset()
-    case "recognizing" where mic: paused = true; status = "Распознаю речь…"
-    case "query" where mic:
-      guard !text.isEmpty else { reset("Повтори вопрос"); return }
-      question = text
-      ask()
-    case "unsure":
-      guard plan.enabled, let jpeg = event["jpeg"] else { receive(["state":"answer","text":text]); return }
-      let id = token
-      status = "Спрашиваю ChatGPT…"
-      cloud = Task {
-        do {
-          let reply = try await plan.answer(question,game:game,jpeg:jpeg)
-          if id == token { receive(["state":"answer","text":"ChatGPT · "+reply]) }
-        } catch {
-          if id == token { answer = text; reset(error.localizedDescription) }
-        }
-      }
-    case "answer":
-      answer = text
-      if readAloud {
-        paused = true
-        status = "Отвечаю…"
-        let line = AVSpeechUtterance(string:text)
-        line.voice = AVSpeechSynthesisVoice(language:"ru-RU")
-        speaker.speak(line)
-        speechTask = Task { [weak self] in
-          repeat { try? await Task.sleep(for:.milliseconds(250)) }
-          while !Task.isCancelled && self?.speaker.isSpeaking == true
-          if !Task.isCancelled { self?.reset() }
-        }
-      } else { reset() }
+    case "voice" where mic && !training && !busy:
+      guard let data = Data(base64Encoded:event["wav"] ?? "") else { reset("Повтори вопрос"); return }
+      question = ""
+      ask(data)
+    case "frame" where busy:
+      let recording = wav
+      wav = nil
+      submit(recording,event["jpeg"],event["previous"])
     case "failed": if training { stopMic() }; reset("Не удалось обработать запрос · "+text)
     default: break
     }
@@ -185,27 +292,155 @@ import ImageIO
     answer = ""
     status = "Кадр выбран"
   }
-  func ask() {
-    guard ready, !busy else { return }
-    let text = question.trimmingCharacters(in:.whitespacesAndNewlines)
-    guard !text.isEmpty else { reset("Введи вопрос"); return }
-    paused = true
+  private func reveal() {
+    showCard = true
+    speechTask?.cancel()
+    speechTask = Task {
+      try? await Task.sleep(for:.seconds(12))
+      if !Task.isCancelled { showCard = false }
+    }
+  }
+  private func stream(_ data:Data,id:UUID,cue:Bool = false) throws {
+    guard token == id else { throw CancellationError() }
+    let pcm = try TranslationPCM.decode(data)
+    if session == nil && preview == nil {
+      let engine = AVAudioEngine()
+      preview = engine
+      engine.attach(previewNode)
+      engine.connect(previewNode,to:engine.mainMixerNode,format:TranslationPCM.format)
+      try engine.start()
+    }
+    if let session, session.recovering || !session.engine.isRunning { return }
+    let node = narrator
+    node.volume = min(1,gain)
+    let peak = AssistSound.amplify(pcm,by:gain)
+    if !cue {
+      talking = true
+      power = min(1,peak*2)
+    }
+    queued += 1
+    node.scheduleBuffer(pcm,completionCallbackType:session?.arcStatus == nil ? .dataPlayedBack : .dataRendered) { [weak self] _ in
+      Task { @MainActor in
+        guard let self,self.token == id else { return }
+        self.queued = max(0,self.queued-1)
+        if cue && self.queued == 0 { self.narrator.stop() }
+      }
+    }
+    if !node.isPlaying { node.play() }
+  }
+  func previewVoice() {
+    guard !active, !mic, audio.speak else { return }
+    if !localSpeech && !audio.permitted { singleQuestion = true; audio.permitted = true }
+    let id = token, name = localSpeech ? roleName : audio.voice.capitalized
     busy = true
-    listening = false
-    answer = ""
-    status = "Смотрю на экран…"
+    audition = "Подготовка · " + name
+    status = audition
+    cloud = Task {
+      defer {
+        if id == token {
+          narrator.stop()
+          queued = 0
+          talking = false
+          busy = false
+          power = 0
+          releaseConsent()
+          status = audition
+        }
+      }
+      do {
+        try await narrate("Посмотри направо. За стеклом виден проход.") { data in
+          try self.stream(data,id:id)
+          self.audition = "Звучит · " + name
+        }
+        let end = Date().addingTimeInterval(12)
+        while queued > 0 && Date() < end { try await Task.sleep(for:.milliseconds(50)) }
+        if id == token { audition = queued == 0 ? "Готово · " + name : "Звук задержался" }
+      } catch { if id == token { audition = error.localizedDescription } }
+    }
+  }
+  func ask(_ voice:Data? = nil) {
+    guard ready, !busy,!training else { return }
+    guard voice != nil || !question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { reset("Введи вопрос"); return }
+    if voice != nil && !audio.permitted && session == nil { reset("Чуви слышит тебя · локальная проверка"); return }
+    paused = true; busy = true; listening = false; answer = ""
+    if once { stopMic() }
+    status = "Готовлю вопрос…"
+    rememberFrame()
     let id = token, screen = remote?.screen, sample = still
-    Task {
+    cloud = Task {
       let image = await Task.detached { screen?.image() }.value
       guard token == id else { return }
-      var message = image ?? [:]
-      if let sample, remote == nil { message["image"] = sample.base64EncodedString() }
-      guard message["image"] != nil else { reset(remote == nil ? "Выбери кадр или подключи Xbox" : "Нет свежего кадра Xbox"); return }
-      message["kind"] = "ask"
-      message["direct"] = plan.mode == .cloud
-      message["text"] = String(text.prefix(400))
-      message["game"] = game
-      send(message)
+      if var message = image {
+        let earlier = await previous?.value
+        guard token == id else { return }
+        if let earlier,search { message["previous"] = earlier }
+        wav = voice; message["kind"] = "frame"; send(message)
+      } else {
+        submit(voice,remote == nil ? sample?.base64EncodedString() : nil)
+      }
+    }
+  }
+  private func submit(_ voice:Data?,_ jpeg:String?,_ earlier:String? = nil) {
+    if let voice, !audio.permitted {
+      held = (voice,jpeg,earlier)
+      pendingConsent = true
+      status = "Чуви услышал вопрос"
+      let id = token
+      cloud = Task {
+        try? await Task.sleep(for:.seconds(75))
+        if !Task.isCancelled && token == id && pendingConsent { consent(false) }
+      }
+      return
+    }
+    let id = token, title = game, useSearch = search
+    let voiced = (localSpeech || audio.permitted) && audio.speak
+    cloud = Task {
+      do {
+        status = "Проверяю подписку…"
+        try await plan.prepare()
+        try Task.checkCancellation()
+        if let voice {
+          status = "Распознаю вопрос…"
+          let transcript = try await audio.transcribe(voice)
+          guard id == token else { return }
+          question = transcript
+        }
+        let sites = Guides.sites(title,guideDomains)
+        let cache = UserDefaults.standard.stringArray(forKey:sourceKey) ?? []
+        if question.lowercased().contains("открой источник") {
+          let link = source ?? cache.first.flatMap { Guides.link($0,sites:sites) }
+          if let link { NSWorkspace.shared.open(link); reset("Открыт источник") }
+          else { reset("Для этой игры пока нет сохранённого источника") }
+          return
+        }
+        source = nil
+        status = jpeg == nil ? "ChatGPT · без кадра" : "ChatGPT · анализ кадра"
+        let input = String(question.prefix(500))
+        let history = title.isEmpty ? [] : UserDefaults.standard.stringArray(forKey:memoryKey) ?? []
+        let result = try await plan.answer(input,game:title,jpeg:jpeg,context:history.joined(separator:"\n"),search:useSearch,sites:sites,previous:earlier)
+        guard id == token else { return }
+        answer = result
+        source = plan.citation
+        if let link = source,!title.isEmpty {
+          let links = [link.absoluteString]+cache.filter{$0 != link.absoluteString}
+          UserDefaults.standard.set(Array(links.prefix(6)),forKey:sourceKey)
+        }
+        if !title.isEmpty {
+          UserDefaults.standard.set(Array((history+["Вопрос: "+input+"\nОтвет: "+String(result.prefix(600))]).suffix(6)),forKey:memoryKey)
+        }
+        if voiced && (localSpeech || audio.permitted) && audio.speak {
+          status = "Озвучиваю…"
+          try await narrate(result) { try self.stream($0,id:id) }
+          let deadline = Date().addingTimeInterval(55)
+          while queued > 0 && Date() < deadline { try await Task.sleep(for:.milliseconds(100)) }
+          guard id == token else { return }
+          narrator.stop()
+          try await Task.sleep(for:.milliseconds(350))
+        }
+        if id == token { reset() }
+      } catch {
+        if id == token { narrator.stop(); queued = 0; reset(error.localizedDescription) }
+      }
     }
   }
   func endTraining() {
@@ -215,6 +450,8 @@ import ImageIO
   func erase() { if ready && !mic && !busy { send(["kind":"erase"]) } }
   func activate(_ kind:String = "activate") {
     guard !busy,!training else { return }
+    answer = ""
+    if !mic { starting = true }
     if !ready { pending = kind; if visible && worker == nil { visible = false }; start(); return }
     if !mic { toggleMic(kind); return }
     begin(kind,temporary:false)
@@ -230,14 +467,15 @@ import ImageIO
       }
     } else if kind == "activate" {
       once = temporary
-      listening = true; status = "Слушаю вопрос…"
+      status = "Слушаю вопрос…"
     }
     send(["kind":kind])
   }
   private func stopMic() {
+    monitor?.cancel(); monitor = nil; power = 0
     timer?.cancel(); once = false
+    starting = false
     micID = UUID()
-    capture?.inputNode.removeTap(onBus:0)
     capture?.stop()
     capture = nil
     mic = false
@@ -249,47 +487,50 @@ import ImageIO
     let id = UUID()
     micID = id
     Task { [self] in
+      defer { if micID == id { starting = false } }
       let granted = await AVCaptureDevice.requestAccess(for:.audio)
       guard micID == id, visible, ready, !busy else { return }
-      guard granted else { status = "Разреши микрофон в настройках macOS"; return }
-      let engine = AVAudioEngine()
-      let node = engine.inputNode
-      let fmt = node.outputFormat(forBus:0)
-      let rate = fmt.sampleRate
-      guard rate > 0, fmt.channelCount > 0, fmt.commonFormat == .pcmFormatFloat32 else {
-        status = "Проверь микрофон"; return
-      }
+      guard granted else { reset("Разреши микрофон в настройках macOS"); return }
+      microphones = ChewieMic.devices()
+      guard let device = inputDevice else { reset("Выбери доступный микрофон Чуви"); return }
+      let engine = ChewieMic()
       let gate = DispatchSemaphore(value:3)
-      node.installTap(onBus:0,bufferSize:1024,format:fmt) { [weak self] buffer,_ in
-        guard let samples = buffer.floatChannelData?[0], gate.wait(timeout:.now()) == .success else { return }
-        let data = Data(bytes:samples,count:Int(buffer.frameLength)*4)
+      engine.receive = { [weak self] data in
+        guard gate.wait(timeout:.now()) == .success else { return }
         Task { @MainActor in
           guard let self, self.micID == id, !self.paused, self.mic else { gate.signal(); return }
-          self.send(["kind":"mic","rate":rate,"pcm":data.base64EncodedString(),"float":true])
+          self.send(["kind":"mic","rate":16000,"pcm":data.base64EncodedString()])
           self.writer.async { gate.signal() }
         }
       }
+      capture?.stop()
       capture = engine
-      do { try engine.start(); mic = true; begin(kind,temporary:true) }
-      catch { stopMic(); status = "Микрофон недоступен" }
-    }
-  }
-}
-
-struct ChewieToggle: View {
-  @ObservedObject var ai: Chewie
-  var body: some View {
-    HStack(spacing:4) {
-      Button { ai.activate() } label: { Image(systemName:"mic.circle.fill").font(.title).foregroundStyle(.cyan) }
-        .keyboardShortcut(" ",modifiers:.option).disabled(ai.active).help("Задать вопрос без ключевого слова").accessibilityLabel("Задать вопрос")
-    Button { if ai.visible { ai.stop() } else { ai.start() } } label: {
-      HStack(spacing:7) {
-        Image(systemName:ai.mic ? "mic.fill" : "sparkles")
-          .foregroundStyle(LinearGradient(colors:[.cyan,.indigo,.pink],startPoint:.topLeading,endPoint:.bottomTrailing))
-        Text("Чуви").font(.system(size:14,weight:.semibold))
-      }.padding(.horizontal,13).frame(height:34)
-        .background(.white.opacity(ai.visible ? 0.16 : 0.06),in:Capsule())
-    }.buttonStyle(.plain).help(ai.visible ? "Отключить Чуви" : "Открыть локального ассистента")
+      do {
+        try await engine.start(device)
+        guard micID == id, visible, ready, !busy else { engine.stop(); return }
+        if localSpeech && audio.speak && !training && kind != "train" { try? speaker.warm() }
+        mic = true
+        meterTicks = 0; checks = 0; bestDistance = 1; inputPeak = 0; wakes = 0
+        lastMeter = ProcessInfo.processInfo.systemUptime
+        begin(kind,temporary:true)
+        monitor = Task { [weak self] in
+          while !Task.isCancelled {
+            try? await Task.sleep(for:.seconds(1))
+            guard let self, !Task.isCancelled, self.micID == id else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.busy || self.paused { self.lastMeter = now; continue }
+            if now - self.lastMeter > 3 {
+              self.stopMic()
+              self.reset("Нет данных с микрофона. Проверь вход Чуви.")
+              return
+            }
+          }
+        }
+      } catch {
+        guard micID == id else { return }
+        stopMic()
+        reset(error.localizedDescription)
+      }
     }
   }
 }
@@ -318,7 +559,16 @@ struct ChewieBar: View {
   let compact: Bool
   var testing = false
   var body: some View {
-    if ai.visible {
+    if !testing {
+      if ai.showCard || (ai.busy && !ai.answer.isEmpty) {
+        VStack(alignment:.leading,spacing:5) {
+          Text(ai.status).foregroundStyle(.cyan).font(.headline).lineLimit(2)
+          if let url = ai.source { Link("Источник · "+(url.host ?? ""),destination:url) }
+          if !ai.answer.isEmpty { Text(verbatim:ai.answer).lineLimit(5).textSelection(.enabled) }
+        }.padding(14).frame(maxWidth:.infinity,alignment:.leading)
+          .background(.white.opacity(0.065),in:RoundedRectangle(cornerRadius:14)).padding(12)
+      }
+    } else if ai.visible {
       VStack(alignment:.leading,spacing:8) {
         HStack(spacing:10) {
           Image(systemName:ai.busy ? "sparkles" : ai.mic ? "mic.fill" : "waveform")
@@ -331,20 +581,18 @@ struct ChewieBar: View {
               Label(ai.still == nil ? "Кадр" : "Заменить",systemImage:"photo")
             }.disabled(ai.busy || ai.training)
           }
-          Toggle(isOn:$ai.readAloud) { Image(systemName:ai.readAloud ? "speaker.wave.2" : "speaker.slash") }
-            .toggleStyle(.button).help("Читать ответы системным голосом через выход macOS")
-          if !testing { Button { ai.stop() } label: { Image(systemName:"xmark") }.buttonStyle(.plain).help("Закрыть Чуви") }
         }
         HStack(spacing:12) {
           Button { ai.toggleMic() } label: {
             Label(ai.mic ? "Выключить" : "Ждать «Чуви»",systemImage:ai.mic ? "mic.fill" : "mic")
           }.disabled(!ai.ready || (ai.busy && !ai.mic)).tint(ai.mic ? .orange : .secondary)
           TextField("Спроси Чуви об игре…",text:$ai.question).textFieldStyle(.plain).font(.system(size:16))
-            .onSubmit { ai.ask() }.disabled(!ai.ready || ai.active)
+            .onSubmit { ai.ask() }.disabled(!ai.ready || ai.active).help("Начать запись вопроса без слова Чуви")
           Button { ai.ask() } label: { Image(systemName:"arrow.up.circle.fill").font(.title) }
-            .buttonStyle(.plain).foregroundStyle(.cyan).accessibilityLabel("Спросить Чуви")
+            .buttonStyle(.plain).foregroundStyle(.cyan).accessibilityLabel("Спросить Чуви").help("Отправить введённый вопрос")
             .disabled(ai.question.isEmpty || !ai.ready || ai.active)
         }.padding(.horizontal,12).frame(height:44).background(.white.opacity(0.075),in:RoundedRectangle(cornerRadius:14))
+        if let url = ai.source { Link("Источник · "+(url.host ?? ""),destination:url) }
         if !ai.answer.isEmpty {
           ScrollView {
             Text(verbatim:ai.answer).font(.system(size:15)).textSelection(.enabled)
@@ -368,6 +616,15 @@ struct ChewieSettings: View {
         Text("Мой голос").tag(1)
         Text("Проверка").tag(2)
       }.labelsHidden().pickerStyle(.segmented)
+      Picker("Микрофон",selection:$ai.microphone) {
+        Text("Авто · " + (ChewieMic.preferred(ai.microphones)?.localizedName ?? "нет входа")).tag("")
+        if !ai.microphone.isEmpty && ai.inputDevice == nil { Text("Недоступен").tag(ai.microphone) }
+        ForEach(ai.microphones,id:\.uniqueID) { device in Text(device.localizedName).tag(device.uniqueID) }
+      }.disabled(ai.mic || ai.busy).help("Вход для Чуви. Авто предпочитает микрофон MacBook.").onAppear { ai.microphones = ChewieMic.devices() }
+      if ai.mic {
+        Text(String(format:"Вход %.1f с · пик %.3f · проверок %d · дистанция %.3f · активаций %d",Double(ai.meterTicks)/5,ai.inputPeak,ai.checks,ai.bestDistance,ai.wakes))
+          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+      }
       switch section {
       case 1:
         Text("Научи Чуви узнавать твой голос").font(.title2.bold())
@@ -379,8 +636,8 @@ struct ChewieSettings: View {
           if ai.training { Button("Завершить") { ai.toggleMic() } }
           else {
             Button(ai.count == 0 ? "Записать голос" : "Продолжить запись") { ai.activate("train") }
-              .disabled(!ai.ready || ai.active || ai.count >= 30)
-            Button("Сбросить") { erase = true }.disabled(!ai.ready || ai.count == 0 || ai.mic || ai.busy)
+              .disabled(!ai.ready || ai.active || ai.count >= 30).help("Произнеси Чуви и сделай паузу. Голосовые признаки останутся на Mac.")
+            Button("Сбросить") { erase = true }.disabled(!ai.ready || ai.count == 0 || ai.mic || ai.busy).help("Удалить личные образцы активации")
               .confirmationDialog("Удалить образцы?",isPresented:$erase) {
                 Button("Удалить",role:.destructive) { ai.erase() }
               }
@@ -391,11 +648,11 @@ struct ChewieSettings: View {
         Text("Проверка без запуска игры").font(.title2.bold())
         Text("Выбери кадр и задай вопрос голосом или текстом. Чтобы проверить активацию, включи ожидание и скажи «Чуви». Микрофон включается только по нажатию.").fixedSize(horizontal:false,vertical:true)
         HStack {
-          Button("Вопрос без ключевого слова") { ai.activate() }.disabled(!ai.ready || ai.active)
-          Text(ai.plan.mode.rawValue).foregroundStyle(.secondary)
+          Button("Вопрос без ключевого слова") { ai.activate() }.disabled(!ai.ready || ai.active).help("Начать запись вопроса без слова Чуви")
+          Text("ChatGPT").foregroundStyle(.secondary)
         }
         ChewieBar(ai:ai,compact:true,testing:true)
-      default: PlanSettings(plan:ai.plan)
+      default: PlanSettings(ai:ai,plan:ai.plan,audio:ai.audio)
       }
     }
     .onChange(of:section) { _,next in
@@ -410,43 +667,62 @@ struct ChewieSettings: View {
   }
 }
 private struct PlanSettings:View {
+  @ObservedObject private var manager=VoiceManager.shared
+  @ObservedObject var ai:Chewie
   @ObservedObject var plan:ChatPlan
+  @ObservedObject var audio:ChewieAudio
+
+
   var body:some View {
-    VStack(alignment:.leading,spacing:12) {
-      Text("Как отвечает Чуви").font(.title2.bold())
-      Picker("Режим",selection:$plan.mode) {
-        ForEach(ChatPlan.Mode.allCases,id:\.self) { mode in Text(mode.rawValue).tag(mode) }
-      }.labelsHidden().pickerStyle(.segmented).disabled(plan.busy)
-      Text(plan.mode == .local ? "Qwen анализирует кадр и отвечает на Mac. Для вопросов не нужен интернет." :
-        plan.mode == .hybrid ? "Сначала отвечает Qwen. Если информации не хватает, вопрос, игра и один кадр передаются в ChatGPT." :
-        "Каждый вопрос, название игры и один кадр отправляются в ChatGPT. Голос распознаётся на Mac.")
-        .fixedSize(horizontal:false,vertical:true)
-      if plan.mode != .local {
-        Divider()
-        HStack {
-          if plan.connected {
-            Label("Вы вошли в ChatGPT",systemImage:"checkmark.circle.fill").foregroundStyle(.mint)
-            Spacer()
-            Button("Выйти") { plan.perform("logout") }.disabled(plan.busy)
-          } else if plan.busy { ProgressView().controlSize(.small); Button("Отмена") { plan.cancel() } }
-          else { Button("Войти через ChatGPT") { plan.perform("login") } }
-        }
+    VStack(alignment:.leading,spacing:7) {
+      HStack {
         if plan.connected {
-          HStack {
-            Toggle("Автовыбор",isOn:$plan.automatic)
-            if !plan.automatic {
-              if plan.models.isEmpty { Button("Загрузить модели") { plan.perform("models") } }
-              else {
-                Picker("Модель",selection:Binding(get:{plan.model.isEmpty ? plan.models.first?.0 ?? "" : plan.model},set:plan.choose)) {
-                  ForEach(plan.models,id:\.0) { m in Text(m.1).tag(m.0) }
-                }
-              }
-            }
-          }.disabled(plan.busy)
-          Text("Для игры рекомендуем авто — первая модель из списка подписки. Для коротких подсказок попробуй mini, для сложных загадок — полную модель с анализом изображений.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-        }
-        Text(plan.status).lineLimit(2).foregroundStyle(amber)
+          Label("Вы вошли в ChatGPT",systemImage:"checkmark.circle.fill").foregroundStyle(.mint)
+          Spacer()
+          Button("Выйти") { audio.permitted = false; plan.perform("logout") }.disabled(plan.busy)
+        } else if plan.busy { ProgressView().controlSize(.small); Button("Отмена") { plan.cancel() } }
+        else { Button("Войти через ChatGPT") { plan.perform("login") } }
+        Button("Забыть историю") { ai.forget() }.disabled(ai.busy || ai.game.isEmpty).help("Удалить вопросы, ответы и ссылки этой игры на Mac")
       }
-    }.onAppear { plan.perform("load") }
+      Text("ChatGPT получает вопрос, кадр и до 6 диалогов.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+      Toggle("Поиск по справочникам · текущий и предыдущий кадры",isOn:$ai.search).disabled(ai.busy).help("Искать в справочниках игры с учётом предыдущего кадра")
+      if ai.search { Text("Xbox · до 3 секунд в памяти. «Открой источник» откроет статью.").font(.caption) }
+      if !plan.status.isEmpty { Text(plan.status).font(.callout).lineLimit(2) }
+      Divider()
+      if audio.permitted {
+        Button("Отозвать разрешение на платные запросы") { audio.permitted = false }.disabled(ai.active)
+      }
+      Group {
+        HStack {
+          Picker("Голос",selection:$ai.sourceMode) {
+            Text("Авто").tag("auto")
+            Text("На Mac").tag("local").disabled(!ai.supportsVoices)
+            Text("OpenAI").tag("api")
+          }.frame(width:182).disabled(ai.active)
+            .help("Авто выбирает диктора из пакета. Для пакетов без дикторов используется платный OpenAI.")
+          if ai.localSpeech {
+            Picker("Персонаж",selection:$ai.character) {
+              ForEach(ai.roles) { Text($0.name).tag($0.id) }
+            }.labelsHidden().frame(width:125).disabled(ai.active)
+              .help("Выбор сохраняется для этой озвучки. Голос создаётся на Mac.")
+          } else {
+            Picker("Голос OpenAI",selection:$audio.voice) {
+              ForEach(ChewieAudio.voices,id:\.self) { Text($0.capitalized).tag($0) }
+            }.labelsHidden().frame(width:125).disabled(ai.active).help("Голос для платной озвучки ответа")
+          }
+          Button(ai.localSpeech ? "Прослушать" : "Прослушать · API") { ai.previewVoice() }
+            .disabled(ai.active || ai.mic || !audio.speak || (ai.localSpeech && !ai.supportsVoices))
+            .help(ai.mic ? "Сначала выключи Game Assist" : ai.localSpeech ? "Пример голоса на Mac без отправки текста" : "Короткая фраза через платный API")
+        }
+        HStack {
+          Toggle("Озвучивать ответы",isOn:$audio.speak).disabled(ai.active).help("Выключи, чтобы читать ответы без звука")
+          Text(ai.localSpeech && !ai.supportsVoices ? "Нужна модель · Настройки → Модели" : ai.localSpeech ? "Синтез на Mac · распознавание платное" : "Распознавание и синтез · платный API")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        if !ai.audition.isEmpty { Text(ai.audition).font(.caption).lineLimit(2) }
+        Text("Ключ и расходы — в разделе OpenAI").font(.caption).foregroundStyle(.secondary)
+      }
+      Text(String(format:"Чуви за запуск · %.1f с речи · %d озвучек · ≈ $%.5f",audio.seconds,audio.replies,audio.estimate)+(audio.incomplete ? " · неполно" : "")).font(.callout).monospacedDigit()
+    }.controlSize(.regular).onAppear { plan.perform("load") }
   }
 }

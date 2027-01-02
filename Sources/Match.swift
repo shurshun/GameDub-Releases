@@ -118,8 +118,20 @@ final class Matcher {
       durations = try JSONDecoder().decode([Double].self, from: Data(contentsOf: root.appendingPathComponent("durations.json")))
     }
   }
+  func dialogues(_ samples:[Float], full:Bool, prepare:((Int)->Void)? = nil) -> [Hit] {
+    if let bank { return full ? bank.dialogues(samples) : [] }
+    var hits = [Hit]()
+    if let first = find(samples,full:full,prepare:prepare) { hits.append(first) }
+    if full && samples.count >= 4800 && hits.isEmpty {
+      for hit in lines.overlap where !hits.contains(where:{ $0.index == hit.index }) {
+        hits.append(hit)
+      }
+    }
+    return hits
+  }
   func find(_ samples: [Float], full: Bool = true, prepare: ((Int) -> Void)? = nil) -> Hit? {
     if let bank { return full ? bank.find(samples) : nil }
+    lines.overlap = []
     if let hit = prefix.find(samples, early: true, prepare: prepare) { return hit }
     if let hit = prefix.find(samples) { return hit }
     if full && samples.count >= 4800 { return lines.find(samples) }
@@ -178,6 +190,7 @@ final class Landmarks {
       guard j == words.count else { throw CocoaError(.fileReadCorruptFile) }
     }
   }
+  var overlap = [Hit]()
   // One score per clip and alignment. Reuse storage on the serial analysis queue.
   func find(_ samples: [Float], following: (index: Int, offset: Int)? = nil) -> Hit? {
     var strong = [Int]()
@@ -194,9 +207,13 @@ final class Landmarks {
     var best = 0
     var winner = 0
     var second = 0
+    var leaders = [Int:Hit]()
     var continuation: Hit?
     for k in strong {
       let score = Int(scores[k]) + Int(scores[k - 1]) + Int(scores[k + 1])
+      if following == nil && score >= 70 && score > (leaders[k/width]?.votes ?? 0) {
+        leaders[k/width] = Hit(index:k/width,votes:score,offset:k%width-512)
+      }
       // Once locked, verify just the expected edit and time. Repeated sounds
       // elsewhere in the movie can tie this score during quiet passages.
       if let following, k / width == following.index,
@@ -213,6 +230,7 @@ final class Landmarks {
       }
     }
     for k in touched { scores[k] = 0 }
+    overlap = leaders.count == 2 && best < second * 2 ? leaders.values.sorted { $0.votes > $1.votes } : []
     if let continuation { return continuation }
     guard best >= 28, best >= second * 2 else { return nil }
     return Hit(index: winner / width, votes: best, offset: (winner % width) - 512)
@@ -570,9 +588,13 @@ final class BankIndex {
     }
     return n
   }
-  func find(_ x:[Float]) -> Hit? {
+  func find(_ x:[Float]) -> Hit? { dialogues(x).first }
+  func dialogues(_ x:[Float]) -> [Hit] {
     let q = Self.frames(x,fft)
-    guard let hit = search(q), hit.index < playable else { return nil }
+    return search(q).compactMap { checked($0,q,x) }
+  }
+  private func checked(_ hit:Hit,_ q:[UInt32],_ x:[Float]) -> Hit? {
+    guard hit.index < playable else { return nil }
     // Playback always starts at the beginning. Reject stale cues before preemption.
     guard x.count + hit.offset * 160 <= 5 * 8000 else { return nil }
     // A sustained background tone can accumulate many votes for a line.
@@ -605,9 +627,9 @@ final class BankIndex {
     }
     return hit
   }
-  private func search(_ q:[UInt32]) -> Hit? {
-    guard q.count>=18 else { return nil }
-    return data.withUnsafeBytes { raw -> Hit? in
+  private func search(_ q:[UInt32]) -> [Hit] {
+    guard q.count>=18 else { return [] }
+    return data.withUnsafeBytes { raw -> [Hit] in
       let w = raw.bindMemory(to:UInt32.self)
       let b = starts.count+2
       var votes = [Int:Int]()
@@ -622,7 +644,7 @@ final class BankIndex {
           votes[bucket,default:0] += 1
         }
       }
-      var best = 0, next = 0, winner = -1, alignment = 0
+      var candidates = [Int:Hit]()
       for (key,n) in votes where n>=4 {
         let id = key>>16, offset = (key&65535)-512
         let start = starts[id], end = starts[id+1]
@@ -637,14 +659,33 @@ final class BankIndex {
           if matches>=2 { good+=1 }
         }
         guard good>=9, score>=30, score*10>=active*8 else { continue }
-        if score>best {
-          if id != winner { next=best }
-          winner=id; alignment=offset; best=score
-        } else if id != winner { next=max(next,score) }
+        if score > (candidates[id]?.votes ?? 0) {
+          candidates[id] = Hit(index:id,votes:score,offset:offset)
+        }
       }
-      // The original-only tail competes fully. Never fall back to the runner-up.
-      guard winner>=0, best>=38, winner>=playable || best>=next+8 else { return nil }
-      return Hit(index:winner,votes:best,offset:alignment)
+      let ranked = candidates.values.sorted { $0.votes > $1.votes }
+      guard let first = ranked.first, first.index < playable, first.votes >= 38 else { return [] }
+      guard ranked.count > 1 else { return [first] }
+      let second = ranked[1]
+      let single = first.votes >= second.votes+8 ? [first] : []
+      guard second.index < playable, second.votes >= 38,
+            ranked.count < 3 || second.votes >= ranked[2].votes+8 else { return single }
+      // Each speaker must explain peaks the other recording cannot explain.
+      func reference(_ hit:Hit,_ j:Int) -> UInt32 {
+        let p = starts[hit.index]+j+hit.offset
+        return p >= starts[hit.index] && p < starts[hit.index+1] ? w[refs+p] : 0
+      }
+      var left = 0, right = 0
+      for j in q.indices {
+        let a = reference(first,j), b = reference(second,j)
+        for shift in [0,8,16] {
+          let bin = (q[j]>>shift)&255
+          let diff = Self.matches(bin,a)-Self.matches(bin,b)
+          if diff > 0 { left+=1 }
+          if diff < 0 { right+=1 }
+        }
+      }
+      return min(left,right) >= 24 ? [first,second] : single
     }
   }
 }

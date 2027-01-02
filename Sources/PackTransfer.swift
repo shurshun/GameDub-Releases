@@ -15,6 +15,7 @@ enum PackTransfer {
   private static func paths(_ pack: GamePack) throws -> Set<String> {
     var result: Set<String> = ["manifest.json","catalog.json"]
     let fm = FileManager.default
+    for role in pack.info.narrators ?? [] where role.reference { result.insert(role.path) }
     if pack.cover != nil { result.insert("cover.jpg") }
     if pack.banner != nil { result.insert("banner.jpg") }
     if pack.license != nil { result.insert("LICENSE.md") }
@@ -81,7 +82,7 @@ enum PackTransfer {
     var total = 0
     var files = [(String,URL,Int)]()
     for name in names.sorted() {
-      guard fixed.contains(name) || (name.utf8.count < 200 &&
+      guard fixed.contains(name) || name.wholeMatch(of:#/narrators\/[a-z0-9_-]{1,40}\.wav/#) != nil || (name.utf8.count < 200 &&
         name.wholeMatch(of: #/(?:voice|source|tests)\/[a-zA-Z0-9_-]{1,80}\/[0-9]+\.wav|movies\/[a-zA-Z0-9_-]+\.ru\.wav/#) != nil) else { throw invalid }
       let src = try GamePack.checked(source,name,max:32*1024*1024*1024)
       guard let n = try src.resourceValues(forKeys:[.fileSizeKey]).fileSize else { throw invalid }
